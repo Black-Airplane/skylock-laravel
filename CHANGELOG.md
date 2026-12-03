@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.3
+
+Laravel 11 is supported again, so an app still on it can be watched while it's upgraded.
+
+- **Laravel 11, 12 and 13.** 0.1.0 left Laravel 11 out. Its security support ended on March 12, 2026, every 11.x release has open security advisories with no fix in 11.x, and Composer won't choose one for a fresh install. But an app already on Laravel 11 can still add the reporter, because Composer keeps the Laravel version the app has already locked. Those apps are the ones SkyLock most needs to see, and it flags Laravel 11 as past its security support. The reporter needed no code changes for 11: it already checks that Laravel has `schedule:pause` before it reads it, and Laravel 11 doesn't.
+- CI tests Laravel 11 on PHP 8.2 to 8.4, the versions Laravel 11 supports, with Composer's advisory block turned off for that job only.
+
 ## 0.6.2
 
 The security updates a server is waiting for are only ones for packages it has installed.
