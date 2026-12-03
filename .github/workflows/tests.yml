@@ -16,10 +16,13 @@ jobs:
       fail-fast: false
       matrix:
         php: ['8.2', '8.3', '8.4', '8.5']
-        laravel: ['12', '13']
+        laravel: ['11', '12', '13']
         exclude:
           - php: '8.2'
             laravel: '13'
+          # Laravel 11 supports PHP 8.2 to 8.4.
+          - php: '8.5'
+            laravel: '11'
     steps:
       - uses: actions/checkout@v4
 
@@ -30,6 +33,11 @@ jobs:
 
       - name: Install Laravel ${{ matrix.laravel }}
         run: |
+          # Every Laravel 11 release has security advisories with no fix in
+          # 11.x, so Composer's advisory block would refuse all of them here.
+          # Apps already on 11 keep the version they have locked, which
+          # Composer doesn't block, and the reporter is there to flag it.
+          if [ "${{ matrix.laravel }}" = "11" ]; then composer config audit.block-insecure false; fi
           composer require "illuminate/console:^${{ matrix.laravel }}.0" "illuminate/http:^${{ matrix.laravel }}.0" "illuminate/support:^${{ matrix.laravel }}.0" --no-update --no-interaction
           composer update --prefer-dist --no-interaction --no-progress
 
