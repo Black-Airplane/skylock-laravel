@@ -7,7 +7,8 @@ use Throwable;
 
 /**
  * What the reporter remembers between minutes: the schedule's hash, what the
- * app runs on, and the task events the scheduler noted for the minute report.
+ * app runs on, the server's package list as it was last built, and the task
+ * events the scheduler noted for the minute report.
  * Small files under storage, not the app's cache, so remembering costs the
  * app nothing it would see: no cache calls, no queries when the cache is the
  * database, nothing in Nightwatch. They're per server, which suits what they
@@ -157,6 +158,44 @@ final class LocalState
         } catch (Throwable) {
             // Not kept: SkyLock hears of these runs from the next ones.
         }
+    }
+
+    /**
+     * Keeps the server's package list as it was last built, in a file of
+     * its own: it runs to a few hundred kilobytes, and what's remembered
+     * every minute shouldn't carry it. Null forgets it.
+     */
+    public static function keepList(?string $json): void
+    {
+        $path = self::listPath();
+        if ($json === null) {
+            @unlink($path);
+
+            return;
+        }
+
+        try {
+            $temporary = $path.'.'.bin2hex(random_bytes(4)).'.tmp';
+            @touch($temporary);
+            @chmod($temporary, 0600);
+            if (@file_put_contents($temporary, $json) === false || ! @rename($temporary, $path)) {
+                @unlink($temporary);
+            }
+        } catch (Throwable) {
+            // Not kept: it's built again when it's next needed.
+        }
+    }
+
+    public static function keptList(): ?string
+    {
+        $json = @file_get_contents(self::listPath());
+
+        return $json === false ? null : $json;
+    }
+
+    public static function listPath(): string
+    {
+        return self::path().'.packages';
     }
 
     public static function notedPath(): string

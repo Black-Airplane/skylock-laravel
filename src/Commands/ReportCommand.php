@@ -4,6 +4,7 @@ namespace BlackAirplane\SkyLockReporter\Commands;
 
 use BlackAirplane\SkyLockReporter\HealthChecks;
 use BlackAirplane\SkyLockReporter\LocalState;
+use BlackAirplane\SkyLockReporter\Packages;
 use BlackAirplane\SkyLockReporter\QueuedOutcomes;
 use BlackAirplane\SkyLockReporter\Revocation;
 use BlackAirplane\SkyLockReporter\ScheduledTasks;
@@ -68,10 +69,14 @@ class ReportCommand extends Command
         $until = Date::now()->addSeconds(self::SEND_FOR_SECONDS);
         $doneBy = Date::now()->addSeconds(self::DONE_WITHIN_SECONDS);
 
+        // The server's package list as it was last built, by its hash: SkyLock says whether it has it.
+        $packages = Packages::hash();
+
         $response = $client->send('POST', 'health', [
             ...self::payload($checks->run()),
             'stackHash' => self::hash($read['stack']),
             'stackCollectedAt' => $read['collectedAt'],
+            ...($packages === null ? [] : ['packagesHash' => $packages]),
         ], timeout: self::TIMEOUT);
 
         // Whether SkyLock takes task events in batches: the scheduler notes them for this report while it does.
@@ -105,7 +110,41 @@ class ReportCommand extends Command
             $this->sendTaskEvents($events, $outcomes, $batches, $until, $doneBy);
         }
 
+        // The server's package list, last: reading it is the slowest thing the reporter does, and
+        // nothing waits on it. A SkyLock that doesn't say whether it has one doesn't take one.
+        if ($response !== null && array_key_exists('packagesKnown', $response) && Date::now()->lessThan($until)) {
+            $this->sendPackages($client, $response['packagesKnown'] === true ? $packages : null, $doneBy);
+        }
+
         return self::SUCCESS;
+    }
+
+    /**
+     * Sends the server's package list when SkyLock doesn't have it, or when
+     * it has changed since the hash this report asked about. It's read
+     * again only when the server's packages or apt's lists have changed;
+     * when that took the time there was, the next report sends it.
+     *
+     * @param  string|null  $known  the hash SkyLock said it has
+     */
+    private function sendPackages(SkyLockClient $client, ?string $known, Carbon $doneBy): void
+    {
+        // Most minutes: SkyLock has the list, and nothing it was built from has changed.
+        if ($known !== null && Packages::isCurrent($known)) {
+            return;
+        }
+
+        $packages = Packages::current();
+        if ($packages === null || $packages['hash'] === $known || Packages::wasRefused($packages['hash']) || ! Date::now()->lessThan($doneBy)) {
+            return;
+        }
+
+        $client->send('PUT', 'packages', $packages['list'], timeout: self::timeoutBefore($doneBy));
+
+        // A list SkyLock read and won't take would be refused again: it waits for the next one.
+        if ($client->refused()) {
+            Packages::refused($packages['hash']);
+        }
     }
 
     /**

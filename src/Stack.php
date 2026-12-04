@@ -180,6 +180,17 @@ final class Stack
     }
 
     /**
+     * The distribution this server runs (`ubuntu`), or null when the app
+     * isn't on a server of its own: a container, or not Linux.
+     */
+    public static function serverSystem(): ?string
+    {
+        $os = self::attempt(self::os(...));
+
+        return is_array($os) && $os['container'] === false ? $os['id'] : null;
+    }
+
+    /**
      * @return array{type: string, id: string|null, version: string|null, container: bool}
      */
     private static function os(): array

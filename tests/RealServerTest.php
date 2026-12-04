@@ -1,14 +1,17 @@
 <?php
 
+use BlackAirplane\SkyLockReporter\AptSources;
 use BlackAirplane\SkyLockReporter\DebianVersion;
 use BlackAirplane\SkyLockReporter\Listening;
+use BlackAirplane\SkyLockReporter\Packages;
 use BlackAirplane\SkyLockReporter\Processes;
 use BlackAirplane\SkyLockReporter\ServerFiles;
 use BlackAirplane\SkyLockReporter\Stack;
 
 /*
  * On a real Ubuntu server, held against apt itself: the security updates the
- * reporter counts from apt's lists, and the order it puts versions in.
+ * reporter counts from apt's lists, the order it puts versions in, and
+ * (from 0.7) the whole package list.
  * Fixtures only show the cases someone thought of; these show the archive.
  * CI runs them on Ubuntu 22.04 and 24.04 (SKYLOCK_REAL_SERVER=1, with
  * python3-apt installed and apt's lists fresh).
@@ -88,6 +91,197 @@ it('reads every list in seconds, a few megabytes at a time', function () {
 
     expect($seconds)->toBeLessThan(5)
         ->and($megabytes)->toBeLessThan(48);
+});
+
+/*
+ * From 0.7, the server's package list, held against apt's own account of
+ * what's installed and what each source offers (python3-apt reads the same
+ * lists through apt's own code). Which sources are public ones is the
+ * reporter's own table: the tests for that are in PackagesTest.
+ */
+
+/**
+ * @return list<array{name: string, arch: string, version: string, held: bool, versions: list<array{version: string, order: int, lists: list<array{string, string}>}>}>
+ */
+function aptLists(string ...$arguments): array
+{
+    $script = __DIR__.'/RealServer/apt_package_list.py';
+    exec('/usr/bin/python3 '.implode(' ', array_map('escapeshellarg', [$script, ...$arguments])).' 2>&1', $output, $code);
+    expect($code)->toBe(0, implode("\n", array_slice($output, -20)));
+
+    return json_decode((string) end($output), true, flags: JSON_THROW_ON_ERROR)['packages'];
+}
+
+/**
+ * Where the reporter's list and apt's account differ, a line each: none
+ * when every installed package is named or counted as apt has it.
+ *
+ * @param  array<string, mixed>  $list
+ * @param  list<array{name: string, arch: string, version: string, held: bool, versions: list<array{version: string, order: int, lists: list<array{string, string}>}>}>  $apt
+ * @return list<string>
+ */
+function differencesFromApt(array $list, array $apt): array
+{
+    $position = [];
+    foreach ($list['sources'] as $i => $source) {
+        $position["{$source['id']}|{$source['suite']}|{$source['component']}"] = $i;
+    }
+    // The list file apt read a version from, as the place in the reporter's sources; null when it isn't a public one.
+    $ids = [];
+    $sourceOf = function (string $file) use ($position, &$ids): ?int {
+        $named = AptSources::named($file);
+        if ($named === null) {
+            return null;
+        }
+        $id = $ids[$named['at'].'|'.$named['suite']] ??= AptSources::id($named['at'], $named['suite']) ?? false;
+
+        return $id === false ? null : ($position["{$id}|{$named['suite']}|{$named['component']}"] ?? -1);
+    };
+
+    $mine = [];
+    foreach ($list['packages'] as $package) {
+        $mine[$package['name'].':'.$package['arch']] = $package;
+    }
+
+    $differences = [];
+    $named = 0;
+    foreach ($apt as $package) {
+        $key = $package['name'].':'.$package['arch'];
+        $from = $newer = [];
+        $builtFrom = null;
+        foreach ($package['versions'] as $version) {
+            foreach ($version['lists'] as [$file, $source]) {
+                $at = $sourceOf($file);
+                if ($at === null) {
+                    continue;
+                }
+                // Newest first: the first public list seen says what the package is built from now.
+                $builtFrom ??= $source;
+                if ($version['order'] === 0) {
+                    $from[$at] = $at;
+                } elseif ($version['order'] > 0) {
+                    $newer[$at] ??= ['from' => $at, 'version' => $version['version']];
+                }
+            }
+        }
+
+        if ($builtFrom === null) {
+            // No public source has it: counted, never named.
+            if (isset($mine[$key])) {
+                $differences[] = "{$key} is named, and no public source carries it";
+            }
+
+            continue;
+        }
+
+        $named++;
+        ksort($from);
+        ksort($newer);
+        $expected = [
+            'name' => $package['name'],
+            'arch' => $package['arch'],
+            'from' => array_values($from),
+            ...($builtFrom !== $package['name'] ? ['sourcePackage' => $builtFrom] : []),
+            ...($newer !== [] ? ['newer' => array_values($newer)] : []),
+            ...($package['held'] ? ['held' => true] : []),
+        ];
+        $row = $mine[$key] ?? null;
+        $version = $row['version'] ?? null;
+        unset($row['version']);
+        ksort($expected);
+        if ($row !== null) {
+            ksort($row);
+        }
+
+        if ($row !== $expected) {
+            $differences[] = "{$key}: apt says ".json_encode($expected).', the reporter '.json_encode($row);
+        } elseif ($version !== $package['version'] && ($version !== null || $from !== [])) {
+            // A version a public source has is always sent; one it withholds is the only other answer.
+            $differences[] = "{$key}: apt has {$package['version']} installed, the reporter sends ".json_encode($version);
+        }
+    }
+
+    if (count($list['packages']) !== $named || $list['unlisted'] !== count($apt) - $named) {
+        $differences[] = sprintf('apt has %d installed, %d of them in a public source; the reporter names %d and counts %d more', count($apt), $named, count($list['packages']), $list['unlisted']);
+    }
+
+    return $differences;
+}
+
+/**
+ * @return array<string, mixed>
+ */
+function reporterLists(string $root = ''): array
+{
+    ServerFiles::$root = $root;
+
+    return (array) Packages::list();
+}
+
+it('lists every installed package as apt has it: where its version is, and what’s newer in each source', function () {
+    $list = reporterLists();
+    $apt = aptLists();
+    $rows = collect($list['packages']);
+    fwrite(STDERR, sprintf(
+        "\nPackages: %d named (%d with a newer version waiting, %d with the version withheld, %d held), %d counted, %d sources not public. Public sources: %s. %d bytes.\n",
+        $rows->count(),
+        $rows->filter(fn (array $package): bool => isset($package['newer']))->count(),
+        $rows->whereNull('version')->count(),
+        $rows->filter(fn (array $package): bool => $package['held'] ?? false)->count(),
+        $list['unlisted'],
+        $list['unknownSources'],
+        collect($list['sources'])->countBy('id')->map(fn (int $lists, string $id): string => "{$id} ({$lists})")->implode(', '),
+        strlen((string) json_encode($list)),
+    ));
+    fwrite(STDERR, 'Waiting outside Ubuntu’s archive: '.$rows->filter(fn (array $package): bool => collect($package['newer'] ?? [])->contains(fn (array $newer): bool => ! str_starts_with($list['sources'][$newer['from']]['id'], 'ubuntu')))->pluck('name')->take(12)->implode(', ')."\n");
+
+    expect(count($apt))->toBeGreaterThan(200)
+        ->and(array_slice(differencesFromApt($list, $apt), 0, 10))->toBe([])
+        // Ubuntu's archive on whichever mirror the machine uses, and the two sources CI added.
+        ->and(array_values(array_unique(array_column($list['sources'], 'id'))))->toContain('ubuntu', 'pgdg', 'redis')
+        // The programs CI installed from Ubuntu's archive, with a newer build waiting in a source nothing installs from.
+        ->and($rows->contains(fn (array $package): bool => collect($package['newer'] ?? [])->contains(fn (array $newer): bool => in_array($list['sources'][$newer['from']]['id'], ['pgdg', 'redis'], true))))->toBeTrue()
+        ->and(strlen((string) json_encode($list)))->toBeLessThan(500_000);
+});
+
+it('lists them as apt does once some packages are behind', function () {
+    $root = sys_get_temp_dir().'/skylock-real-server-'.bin2hex(random_bytes(4));
+    mkdir("{$root}/var/lib/dpkg", recursive: true);
+    mkdir("{$root}/var/lib/apt");
+    symlink('/var/lib/apt/lists', "{$root}/var/lib/apt/lists");
+
+    try {
+        $made = aptSays('--write-older', "{$root}/var/lib/dpkg/status")['madeOlder'];
+        $list = reporterLists($root);
+
+        expect($made)->toBeGreaterThan(5)
+            ->and(collect($list['packages'])->filter(fn (array $package): bool => isset($package['newer']))->count())->toBeGreaterThanOrEqual($made)
+            ->and(array_slice(differencesFromApt($list, aptLists('--status', "{$root}/var/lib/dpkg/status")), 0, 10))->toBe([]);
+    } finally {
+        exec('rm -rf '.escapeshellarg($root));
+    }
+});
+
+it('builds the whole list in seconds, a few megabytes at a time, and keeps it for the next minute', function () {
+    $memory = memory_get_usage();
+    memory_reset_peak_usage();
+    $started = hrtime(true);
+
+    $built = Packages::current(fresh: true);
+
+    $seconds = (hrtime(true) - $started) / 1e9;
+    $megabytes = (memory_get_peak_usage() - $memory) / 1024 / 1024;
+    $started = hrtime(true);
+    $kept = Packages::current();
+    $again = (hrtime(true) - $started) / 1e9;
+    fwrite(STDERR, sprintf("\nPackage list built in %.2f s, peak %.1f MB more; read back in %.3f s.\n", $seconds, $megabytes, $again));
+
+    expect($built)->not->toBeNull()
+        ->and($seconds)->toBeLessThan(3)
+        ->and($megabytes)->toBeLessThan(48)
+        ->and($kept)->toBe($built)
+        ->and($again)->toBeLessThan(0.5)
+        ->and(Packages::hash())->toBe($built['hash']);
 });
 
 /*

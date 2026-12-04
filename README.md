@@ -41,8 +41,8 @@ Only these, and nothing else:
 - **What the app runs on, when it changes** (read at most once an hour, again within a minute of a deploy, a change to the server's packages or a restart of nginx or another program on its list, and straight away when someone asks SkyLock to check again; SkyLock asks for it when it doesn't have the latest):
   - The operating system's ID and version (`ubuntu`, `22.04`) and whether it's a container.
   - On Debian and Ubuntu: how many security updates are waiting, whether a restart is needed to finish installing updates (since when, and whether it's for a new kernel: a yes or no, never package names), which kernel is running (Ubuntu: its build and flavour), whether security updates install themselves, and whether Ubuntu Pro's extended support is on.
-  - How the waiting security updates are counted, on Ubuntu: installed packages with a newer version in the release's security pocket (`noble-security`), from the package manager's own list of what's installed (`/var/lib/dpkg/status`) and apt's saved lists of what Ubuntu's archive offers (`/var/lib/apt/lists`). Ubuntu's own count (update-notifier's, in the login message) also counts packages that aren't installed but that a full upgrade would add, which unattended upgrades never install, so it can stay above zero on a server missing no fix. Every package's entry is read on the server; only the count leaves it, never a name or a version. Where apt keeps its lists compressed, or they can't be read, Ubuntu's count is sent instead. Debian: the count update-notifier keeps, where it's installed.
-  - Which nginx is installed and who packaged it, on Debian and Ubuntu: its version (`1.28.1`) and `nginx-org`, `ondrej`, `ubuntu`, `debian` or `other`. The scheduler reads it from the package manager's own list (`/var/lib/dpkg/status`), so it needs no visitor: a site nobody has opened in days still says. Only nginx's version and packager leave the server, never another package's name or version.
+  - How the waiting security updates are counted, on Ubuntu: installed packages with a newer version in the release's security pocket (`noble-security`), from the package manager's own list of what's installed (`/var/lib/dpkg/status`) and apt's saved lists of what Ubuntu's archive offers (`/var/lib/apt/lists`). Ubuntu's own count (update-notifier's, in the login message) also counts packages that aren't installed but that a full upgrade would add, which unattended upgrades never install, so it can stay above zero on a server missing no fix. Every package's entry is read on the server, and for this count only the count leaves it. (From 0.7 the packages a public source carries are named in the server's package list, below.) Where apt keeps its lists compressed, or they can't be read, Ubuntu's count is sent instead. Debian: the count update-notifier keeps, where it's installed.
+  - Which nginx is installed and who packaged it, on Debian and Ubuntu: its version (`1.28.1`) and `nginx-org`, `ondrej`, `ubuntu`, `debian` or `other`. The scheduler reads it from the package manager's own list (`/var/lib/dpkg/status`), so it needs no visitor: a site nobody has opened in days still says. Before 0.7, only nginx's version and packager left the server, never another package's name or version. From 0.7, see [The server's packages](#the-servers-packages).
   - Whether that nginx is the one running, or still waits on a restart: a yes or no, from two file times (when nginx's process id file, `/run/nginx.pid`, and its program, `/usr/sbin/nginx`, were written). An upgraded nginx keeps running the old version until it's restarted; this is how SkyLock can tell, within a minute, without a visitor.
   - The PHP running the scheduler, and the PHP serving web requests: about one web request in 50 notes its PHP version and SAPI after the response has gone, with one write to the cache. Nothing of the request is read. Each server keeps its own note for a week, and a note from before the server's packages last changed isn't sent. Set `SKYLOCK_REPORTER_WEB_RUNTIME=false` to turn that off.
   - Laravel's version; the default database's product and version (`mysql`, `8.0.36`) and who built it when its version says (`pgdg`, `ubuntu` or `debian`); Redis or Valkey's version when the cache, queue or sessions use it.
@@ -53,6 +53,7 @@ Only these, and nothing else:
   - Whether an error monitor (Sentry, Bugsnag, Flare, Honeybadger, Rollbar, Nightwatch) is configured: one boolean.
   - From 0.7, on a Debian or Ubuntu server (not in a container), what the server itself is doing. See [The server](#the-server).
   - From 0.7, wherever the app runs, what a deploy left in it that production doesn't need. See [The app's install](#the-apps-install).
+- **From 0.7, an Ubuntu server's packages, when they change:** the installed packages a public source carries, each with its version and the sources that have it or a newer one. A package no public source carries is counted and never named. See [The server's packages](#the-servers-packages).
 
   It reads plain files and asks PHP and the app's own connections; it never runs a command. Anything it can't read is sent as nothing.
 - **When your schedule changes:** each scheduled task's cron expression, time zone, a label and a key that's a hash of its full command. The label is the task's `->description()` if it has one. Otherwise it's a single name taken from the command and nothing else: the artisan command (`backup:run`) or the program's file name (`sync.sh`), never a variable set in front of it, a path, a URL or an argument; a command with no plain name is "Scheduled task". Tasks limited to other environments (`->environments('production')` on staging) are left out: they never run there.
@@ -75,6 +76,35 @@ From 0.7 the reporter says more about the server than what the app itself uses. 
   - A process inside a container on the server isn't counted. Two of the same program count once, as the one that has run longest.
   - Null when it can't see other users' processes (a server that hides them, `hidepid`).
 - **How many programs were installed by hand:** what's in `/usr/local/bin` and `/usr/local/sbin` that no package owns, by dpkg's lists of each package's files. Nothing installed that way is in the package manager's list, so nothing says when it needs an update. A count, never a name.
+
+### The server's packages
+
+From 0.7, on an Ubuntu server (not in a container), the reporter sends which packages are installed and where each comes from. SkyLock could already count the security updates waiting in Ubuntu's archive. It couldn't see an update waiting anywhere else: in PostgreSQL's own source, Redis's, nginx's, or a PPA. Nothing installs from those automatically, so that's where a server falls behind without anyone noticing.
+
+One rule decides what leaves the server: **a name is sent only when it's already public.**
+
+- **A source is public only when it's in the reporter's fixed table,** and only when where it is (its host and path) and what its own release file calls itself (`Origin`) both match:
+  - Ubuntu's archive, on Canonical's own hosts (a cloud's regional copy included) and the mirrors DigitalOcean, Linode and kernel.org run;
+  - Ubuntu Pro;
+  - PostgreSQL's (`apt.postgresql.org`), Redis's (`packages.redis.io`), nginx's (`nginx.org`), MySQL's, MariaDB's, Docker's and NodeSource's own;
+  - Ondřej Surý's PHP PPA, and no other PPA, because a PPA's name can be a client's.
+
+  Each was checked against the source itself before it was added.
+
+  Every other source is counted, never named, and its lists are never opened. A private mirror that says it's Ubuntu's isn't believed.
+- **A package is named only when one of those sources carries a package of that name.** Any other installed package is counted, never named.
+- **Its version is sent when a public source has exactly that version,** or when every word in it is one those sources use in a version of that package (`ubuntu`, `pgdg`, `dfsg`). A private rebuild of a public package (`1.24.0-1acme1`) is named, since the name is public, and its version is withheld.
+- **The source package it's built from** (`glibc` for `libc6`, which is the name Ubuntu files its advisories under) is taken from the public source's entry, never from the server's.
+
+For each named package: its name, version, architecture, the sources that carry exactly the installed version, the newest version in each source that has a newer one, and whether it's held. Each source is its id from the table, its suite and its component (`ubuntu`, `noble-security`, `main`). Nothing else from a package's entry is read: not its description, maintainer, dependencies or files.
+
+- It's read from the two lists apt keeps itself: what's installed (`/var/lib/dpkg/status`) and what each source offers (`/var/lib/apt/lists`, saved by every `apt update`). A few megabytes at a time: about a third of a second and 19 MB for Ubuntu 24.04's 150 MB of lists.
+- It's read again only when one of those files changes, after everything else in the minute report has been sent, and kept in a file only the app's user can read (`storage/framework/cache/skylock-reporter.json.packages`).
+- The minute report carries the list's hash, and SkyLock says whether it has it. The list itself is sent only when it doesn't: after an install, an upgrade, or an `apt update` that found something newer for a package the server has. A SkyLock that doesn't ask for it never gets it, and it's never read.
+- Nothing is sent where it can't tell: where apt keeps its lists compressed (as Docker's Ubuntu images do), or a list can't be read whole. Never part of a list.
+- A server whose apt uses a mirror that isn't in the table has its packages counted, not named, until the mirror is added. So does one that reaches its archive through a list of mirrors in a file (apt's `mirror+file`, as GitHub's CI runners do), since apt then names its lists after the file and not a host.
+- `php artisan skylock:test` shows how much of it there is, and `php artisan skylock:test --packages` shows every row.
+- CI holds the whole list against apt's own account, on Ubuntu 22.04 and 24.04 with PostgreSQL's and Redis's sources added.
 
 ### The app's install
 
@@ -118,7 +148,7 @@ When an application is retired in SkyLock, or its client is offboarded, SkyLock 
 
 ## Commands
 
-- `php artisan skylock:test` shows exactly what would be sent, and sends one report, even when SkyLock has revoked the token (so it's also how to resume straight away once it's restored).
+- `php artisan skylock:test` shows exactly what would be sent, and sends one report, even when SkyLock has revoked the token (so it's also how to resume straight away once it's restored). The server's package list is shown as counts; add `--packages` for every row.
 - `php artisan skylock:sync-schedule` sends the schedule now, e.g. from a deploy script. It also happens automatically.
 - `php artisan skylock:report` is the minute report; the scheduler runs it for you, with `--spread` to wait for the app's own second of the minute.
 
