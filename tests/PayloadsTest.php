@@ -50,7 +50,7 @@ const SENT = [
         'patching.listsRefreshedOn', 'patching.autoUpdatesRanOn', 'patching.autoUpdatesSucceededOn', 'patching.held',
         // What the server listens on and runs: port numbers, one of four words, names from a fixed list, times and counts.
         'server', 'server.listening', 'server.listening.*.port', 'server.listening.*.scope', 'server.ufw',
-        'server.processes', 'server.processes.*.name', 'server.processes.*.variant', 'server.processes.*.startedAt', 'server.processes.*.programChangedAt',
+        'server.processes', 'server.processes.*.name', 'server.processes.*.variant', 'server.processes.*.startedAt', 'server.processes.*.startedAtLatest', 'server.processes.*.programChangedAt',
         'server.handInstalledPrograms',
         // What a deploy left in the app: counts, yes or no, and names from fixed lists.
         'app', 'app.devPackages', 'app.devTools', 'app.devTools.*',

@@ -8,6 +8,13 @@ namespace BlackAirplane\SkyLockReporter;
  * the program, and what's running stays the old one until it's restarted:
  * the two times together show a fix that's installed and not yet at work.
  *
+ * "Since when" is two times, the earliest and the latest the process can
+ * have started running the program it runs now. They're the same whenever
+ * the reporter can tell exactly, which is nearly always. PHP-FPM and sshd
+ * load their program again on a reload without becoming a new process, and
+ * a PHP-FPM that keeps no process id file leaves nothing behind that says
+ * when: only that it was before its oldest worker started.
+ *
  * Read from what the kernel says about each process (/proc/<id>/stat, which
  * any user can read) and from file times. It never reads a process's
  * command line or environment, and only names from the list below leave
@@ -33,6 +40,9 @@ final class Processes
         'sshd' => ['program' => '/usr/sbin/sshd', 'ids' => ['/run/sshd.pid']],
     ];
 
+    /** The programs that load their program again on a reload, in the same process. */
+    private const RELOAD_IN_PLACE = ['php-fpm', 'sshd'];
+
     /** What the kernel says about one process is a line of a few hundred bytes. */
     private const STAT_BYTES = 4096;
 
@@ -50,7 +60,11 @@ final class Processes
      * list's order. Null when it can't tell: other users' processes are
      * hidden from this one, or the kernel's files can't be read.
      *
-     * @return list<array{name: string, variant: string|null, startedAt: string, programChangedAt: string|null}>|null
+     * `startedAt` and `startedAtLatest` are the earliest and the latest it
+     * can have started running the program it runs now. The latest is null
+     * when there's no saying.
+     *
+     * @return list<array{name: string, variant: string|null, startedAt: string, startedAtLatest: string|null, programChangedAt: string|null}>|null
      */
     public static function running(): ?array
     {
@@ -81,15 +95,22 @@ final class Processes
             $idFile = self::idFile($program['name'], $id);
             // PostgreSQL names its file after the version and cluster (17-main.pid).
             $variant = $program['variant'] ?? ($program['name'] === 'postgres' && $idFile !== null && preg_match('/^(\d{1,3})-/', basename($idFile), $version) === 1 ? $version[1] : null);
+            $began = $booted + intdiv($process['ticks'], self::TICKS_A_SECOND);
             // PHP-FPM and sshd load a new program on reload without becoming a new process, and write their id again when they do.
-            $started = max($booted + intdiv($process['ticks'], self::TICKS_A_SECOND), $idFile === null ? 0 : (int) ServerFiles::changedAt($idFile));
+            $started = max($began, $idFile === null ? 0 : (int) ServerFiles::changedAt($idFile));
+            $latest = $started;
+            if ($idFile === null && in_array($program['name'], self::RELOAD_IN_PLACE, true)) {
+                // Nothing says when it last reloaded. PHP-FPM ends every worker before it loads its program again, so it was before the oldest one started.
+                $oldest = $program['name'] === 'php-fpm' ? self::oldestWorker($processes, $id, $booted) : null;
+                $latest = $oldest === null ? null : max($started, $oldest);
+            }
             // PostgreSQL's program is in a folder named for its version: without one there's no saying which it is.
             $changed = $program['name'] === 'postgres' && $variant === null ? null : ServerFiles::placedAt(sprintf(self::PROGRAMS[$program['name']]['program'], (string) $variant));
 
             $key = $program['name'].'|'.$variant;
             // Two of the same (a second Redis): the one that has run longest.
             if (! isset($running[$key]) || $started < $running[$key]['started']) {
-                $running[$key] = ['name' => $program['name'], 'variant' => $variant, 'started' => $started, 'changed' => $changed];
+                $running[$key] = ['name' => $program['name'], 'variant' => $variant, 'started' => $started, 'latest' => $latest, 'changed' => $changed];
             }
         }
 
@@ -100,8 +121,29 @@ final class Processes
             'name' => $process['name'],
             'variant' => $process['variant'],
             'startedAt' => gmdate('Y-m-d\TH:i:s\Z', $process['started']),
+            'startedAtLatest' => $process['latest'] === null ? null : gmdate('Y-m-d\TH:i:s\Z', $process['latest']),
             'programChangedAt' => $process['changed'] === null ? null : gmdate('Y-m-d\TH:i:s\Z', $process['changed']),
         ], $running);
+    }
+
+    /**
+     * When the oldest of a process's workers started: the processes it
+     * started that run under its own name. Null when it has none now (a
+     * PHP-FPM that starts workers only as requests come in).
+     *
+     * @param  array<int, array{id: int, name: string, parent: int, ticks: int}>  $processes
+     */
+    private static function oldestWorker(array $processes, int $id, int $booted): ?int
+    {
+        $name = self::program($processes[$id]['name'])['name'] ?? null;
+        $ticks = [];
+        foreach ($processes as $process) {
+            if ($process['parent'] === $id && (self::program($process['name'])['name'] ?? null) === $name) {
+                $ticks[] = $process['ticks'];
+            }
+        }
+
+        return $ticks === [] ? null : $booted + intdiv(min($ticks), self::TICKS_A_SECOND);
     }
 
     /**

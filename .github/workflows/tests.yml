@@ -67,6 +67,8 @@ jobs:
     # What the reporter reads of a server, held against the server's own tools on a real Ubuntu
     # (tests/RealServerTest.php): apt for the security count, version order and package list, ss
     # for what listens, systemd and ps for what runs, apt-mark, ufw and dpkg for the rest.
+    # It runs two PHP-FPMs on purpose: Ubuntu's own, which keeps a process id file, and Ondřej Surý's,
+    # which a Forge server has and which keeps none.
     name: Against a real server, Ubuntu ${{ matrix.ubuntu }}
     runs-on: ubuntu-${{ matrix.ubuntu }}
     strategy:
@@ -104,6 +106,18 @@ jobs:
           sudo unattended-upgrade --dry-run
           systemctl is-active nginx mysql postgresql redis-server memcached ssh "$fpm"
           ls -l /var/lib/apt/periodic /run/*.pid /run/*/*.pid
+
+      - name: PHP-FPM as a Forge server has it, from Ondřej Surý's PPA
+        run: |
+          sudo add-apt-repository -y ppa:ondrej/php
+          sudo apt-get update -qq
+          # A version neither Ubuntu's archive nor the PHP this job runs on has, so it can only be the PPA's.
+          sudo apt-get install -y -qq php8.5-fpm
+          sudo systemctl restart php8.5-fpm
+          systemctl is-active php8.5-fpm
+          apt-cache policy php8.5-fpm | head -3
+          grep -n -E '^;?\s*pid\s*=' /etc/php/8.5/fpm/php-fpm.conf || true
+          ls -l /run/php/
 
       - name: Two sources nothing installs from by itself, added after the programs came from Ubuntu's archive
         run: |
