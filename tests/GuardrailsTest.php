@@ -75,7 +75,7 @@ function filesNaming(string ...$fragments): array
 }
 
 it('reads every file in src', function () {
-    expect(array_keys(sourceTokens()))->toContain('SkyLockClient.php', 'Stack.php', 'Commands/ReportCommand.php')
+    expect(array_keys(sourceTokens()))->toContain('SkyLockClient.php', 'Stack.php', 'ServerFiles.php', 'Commands/ReportCommand.php')
         // The scan itself works: these are really there.
         ->and(filesCalling(['file_put_contents']))->toHaveKey('LocalState.php')
         ->and(filesCalling(['getMessage'], methods: true))->toHaveKey('HealthChecks.php');
@@ -98,7 +98,8 @@ it('talks to SkyLock from one class, and to nothing else', function () {
 });
 
 it('reads files in two places and writes one file', function () {
-    expect(array_keys(filesCalling(['file_get_contents', 'file', 'readfile', 'parse_ini_file', 'scandir', 'glob'])))->toBe(['LocalState.php', 'Stack.php'])
+    // Its own notes, and the server's files: nothing else opens or lists one.
+    expect(array_keys(filesCalling(['file_get_contents', 'file', 'readfile', 'parse_ini_file', 'scandir', 'glob', 'opendir', 'readlink'])))->toBe(['LocalState.php', 'ServerFiles.php'])
         ->and(array_keys(filesCalling(['file_put_contents', 'fwrite', 'rename', 'unlink', 'mkdir', 'touch', 'chmod', 'copy', 'symlink', 'tempnam'])))->toBe(['LocalState.php']);
 });
 

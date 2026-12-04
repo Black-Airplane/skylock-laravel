@@ -14,8 +14,9 @@ use Throwable;
  * each lives, the deployed commit, the hosting, and whether an error monitor
  * is configured.
  *
- * It only reads plain files and asks PHP and the app's own connections; it
- * never runs a command. It sends names from fixed lists, versions, counts
+ * It only reads plain files (through ServerFiles, the one class that reads
+ * the server's) and asks PHP and the app's own connections; it never runs a
+ * command. It sends names from fixed lists, versions, counts
  * and booleans: never a hostname, an address, a connection name or an
  * environment value. Where a database lives is worked out here, from its
  * host, into a name from a fixed list; the host never leaves the app.
@@ -23,9 +24,6 @@ use Throwable;
  */
 final class Stack
 {
-    /** The filesystem root it reads from; tests point it somewhere else. */
-    public static string $root = '';
-
     /**
      * Error monitors, and the config each one is configured by. Only whether
      * it's set leaves the app.
@@ -70,16 +68,6 @@ final class Stack
 
     /** apt's copy of what each of the server's sources offers, saved by every `apt update`. */
     private const APT_LISTS = '/var/lib/apt/lists';
-
-    /**
-     * Those lists and the package list are read this much at a time, whole
-     * entries only, so none of them is ever in memory at once: Ubuntu's
-     * security lists run to tens of megabytes late in a release's life.
-     */
-    private const LIST_CHUNK_BYTES = 4 * 1024 * 1024;
-
-    /** A list bigger than this isn't one apt wrote: Ubuntu's own count is sent instead. */
-    private const LIST_MAX_BYTES = 256 * 1024 * 1024;
 
     /** Where nginx writes its process id when it starts, and its program: every packager's nginx uses these. */
     private const NGINX_PID = '/run/nginx.pid';
@@ -163,7 +151,7 @@ final class Stack
             $mtime(app()->getCachedConfigPath()),
             self::packagesChangedAt(),
             // And when nginx starts: a restart after an upgrade is what puts the fix to work.
-            self::changedAt(self::NGINX_PID),
+            ServerFiles::changedAt(self::NGINX_PID),
         ]));
     }
 
@@ -177,16 +165,16 @@ final class Stack
             return ['type' => $type, 'id' => null, 'version' => null, 'container' => false];
         }
 
-        $release = self::keyValues((string) self::read('/etc/os-release'));
+        $release = self::keyValues((string) ServerFiles::read('/etc/os-release'));
         $id = strtolower($release['ID'] ?? '');
         $version = $release['VERSION_ID'] ?? '';
-        $cgroup = (string) self::read('/proc/1/cgroup');
+        $cgroup = (string) ServerFiles::read('/proc/1/cgroup');
 
         return [
             'type' => 'linux',
             'id' => preg_match('/^[a-z0-9._-]{1,32}$/', $id) === 1 ? $id : null,
             'version' => preg_match('/^[0-9][0-9.]{0,15}$/', $version) === 1 ? $version : null,
-            'container' => self::exists('/.dockerenv') || preg_match('/docker|kubepods|containerd|libpod/', $cgroup) === 1 || getenv('KUBERNETES_SERVICE_HOST') !== false,
+            'container' => ServerFiles::exists('/.dockerenv') || preg_match('/docker|kubepods|containerd|libpod/', $cgroup) === 1 || getenv('KUBERNETES_SERVICE_HOST') !== false,
         ];
     }
 
@@ -207,7 +195,7 @@ final class Stack
         }
 
         // Ubuntu's own count, as update-notifier writes it for the login message.
-        $notice = self::read('/var/lib/update-notifier/updates-available');
+        $notice = ServerFiles::read('/var/lib/update-notifier/updates-available');
         $security = null;
         if ($notice !== null) {
             $security = preg_match('/(\d+)\s+(?:of these\s+)?updates?\s+(?:are|is)\s+(?:standard\s+)?security updates?/i', $notice, $match) === 1 ? (int) $match[1] : 0;
@@ -221,8 +209,8 @@ final class Stack
             'securityUpdates' => $security,
             ...self::restart(),
             'kernel' => $id === 'ubuntu' ? self::kernel() : null,
-            'autoUpdates' => preg_match('/APT::Periodic::Unattended-Upgrade\s+"1"/', (string) self::read('/etc/apt/apt.conf.d/20auto-upgrades')) === 1,
-            'extendedSupport' => self::exists('/etc/apt/sources.list.d/ubuntu-esm-infra.sources') || self::exists('/etc/apt/sources.list.d/ubuntu-esm-infra.list'),
+            'autoUpdates' => preg_match('/APT::Periodic::Unattended-Upgrade\s+"1"/', (string) ServerFiles::read('/etc/apt/apt.conf.d/20auto-upgrades')) === 1,
+            'extendedSupport' => ServerFiles::exists('/etc/apt/sources.list.d/ubuntu-esm-infra.sources') || ServerFiles::exists('/etc/apt/sources.list.d/ubuntu-esm-infra.list'),
         ];
     }
 
@@ -249,7 +237,7 @@ final class Stack
      */
     private static function securityUpdates(): ?int
     {
-        $release = self::keyValues((string) self::read('/etc/os-release'));
+        $release = self::keyValues((string) ServerFiles::read('/etc/os-release'));
         $codename = $release['VERSION_CODENAME'] ?? $release['UBUNTU_CODENAME'] ?? '';
         $lists = preg_match('/^[a-z]{2,20}$/', $codename) === 1 ? self::securityLists($codename) : null;
         if ($lists === null) {
@@ -258,7 +246,7 @@ final class Stack
 
         /** @var array<string, string> $installed each installed package's version, by name and architecture */
         $installed = [];
-        $whole = self::eachEntry(self::$root.self::PACKAGES, function (array $entry) use (&$installed): void {
+        $whole = ServerFiles::eachEntry(ServerFiles::path(self::PACKAGES), function (array $entry) use (&$installed): void {
             // "install ok installed", or "hold ok installed": not removed, half-installed or only configured.
             if (str_ends_with($entry['Status'] ?? '', ' installed')) {
                 $installed["{$entry['Package']}:{$entry['Architecture']}"] = $entry['Version'];
@@ -271,7 +259,7 @@ final class Stack
         /** @var array<string, true> $behind installed packages with a newer version in the security pocket */
         $behind = [];
         foreach ($lists as $list) {
-            $whole = self::eachEntry($list, function (array $entry) use ($installed, &$behind): void {
+            $whole = ServerFiles::eachEntry($list, function (array $entry) use ($installed, &$behind): void {
                 $key = "{$entry['Package']}:{$entry['Architecture']}";
                 if (isset($installed[$key]) && DebianVersion::compare($entry['Version'], $installed[$key]) > 0) {
                     $behind[$key] = true;
@@ -297,8 +285,8 @@ final class Stack
     private static function securityLists(string $codename): ?array
     {
         $pocket = "_dists_{$codename}-security_";
-        $paths = @glob(self::$root.self::APT_LISTS.'/*'.$pocket.'*');
-        if (! is_array($paths)) {
+        $paths = ServerFiles::matching(self::APT_LISTS.'/*'.$pocket.'*');
+        if ($paths === null) {
             return null;
         }
 
@@ -325,88 +313,13 @@ final class Stack
     private static function fromUbuntu(string $release): bool
     {
         foreach (['InRelease', 'Release'] as $file) {
-            $contents = self::readPath($release.$file);
+            $contents = ServerFiles::readPath($release.$file);
             if ($contents !== null) {
                 return preg_match('/^Origin: Ubuntu$/m', $contents) === 1;
             }
         }
 
         return false;
-    }
-
-    /**
-     * Calls $each with every entry of a list in the format dpkg and apt
-     * share (a field a line, an empty line between entries) that names a
-     * package, its architecture and its version, with those fields and its
-     * status. It reads a few megabytes at a time, whole entries only.
-     *
-     * False when it couldn't read the whole file, or the file changed while
-     * it read (apt writes a new list beside the old and moves it into
-     * place): a count from part of a list could leave a package out.
-     *
-     * @param  callable(array{Package: string, Architecture: string, Version: string, Status?: string}): void  $each
-     */
-    private static function eachEntry(string $path, callable $each): bool
-    {
-        $file = fn (): array => [@fileinode($path), @filesize($path), @filemtime($path)];
-        clearstatcache(true, $path);
-        if (! @is_file($path) || ! @is_readable($path)) {
-            return false;
-        }
-        $before = $file();
-        $size = $before[1];
-        if (in_array(false, $before, true) || ! is_int($size) || $size > self::LIST_MAX_BYTES) {
-            return false;
-        }
-
-        $rest = '';
-        for ($offset = 0; $offset < $size; $offset += self::LIST_CHUNK_BYTES) {
-            $chunk = @file_get_contents($path, offset: $offset, length: self::LIST_CHUNK_BYTES);
-            if ($chunk === false || $chunk === '') {
-                return false;
-            }
-
-            $text = $rest.$chunk;
-            $end = $offset + self::LIST_CHUNK_BYTES >= $size ? strlen($text) : strrpos($text, "\n\n");
-            if ($end === false) {
-                $rest = $text;
-
-                continue;
-            }
-
-            self::entries(substr($text, 0, $end), $each);
-            $rest = substr($text, $end + 2);
-        }
-
-        clearstatcache(true, $path);
-
-        return $file() === $before;
-    }
-
-    /**
-     * @param  callable(array{Package: string, Architecture: string, Version: string, Status?: string}): void  $each
-     */
-    private static function entries(string $text, callable $each): void
-    {
-        preg_match_all('/^(Package|Architecture|Version|Status): *(\S.*?) *$/m', $text, $fields, PREG_SET_ORDER);
-
-        /** @var array<string, string> $entry */
-        $entry = [];
-        $done = function () use (&$entry, $each): void {
-            if (isset($entry['Package'], $entry['Architecture'], $entry['Version'])) {
-                $each($entry);
-            }
-            $entry = [];
-        };
-
-        foreach ($fields as [, $field, $value]) {
-            // Every entry starts with its package's name.
-            if ($field === 'Package') {
-                $done();
-            }
-            $entry[$field] = $value;
-        }
-        $done();
     }
 
     /**
@@ -419,7 +332,7 @@ final class Stack
      */
     private static function kernel(): ?array
     {
-        $signature = trim((string) self::read('/proc/version_signature'));
+        $signature = trim((string) ServerFiles::read('/proc/version_signature'));
         $pattern = '/^Ubuntu (\d+\.\d+\.\d+-\d+\.\d+(?:\.\d+)?(?:~\d+\.\d+(?:\.\d+)?)?)-([a-z][a-z0-9]*(?:-[a-z0-9]+)*) \d/';
 
         if (preg_match($pattern, $signature, $match) !== 1 || strlen($match[1]) > 40 || strlen($match[2]) > 30) {
@@ -443,21 +356,20 @@ final class Stack
      */
     private static function restart(): array
     {
-        if (! @is_dir(self::$root.'/var/run')) {
+        if (! ServerFiles::isDirectory('/var/run')) {
             return ['restartPending' => null, 'restartPendingSince' => null, 'restartForKernel' => null];
         }
 
-        $flag = self::$root.'/var/run/reboot-required';
-        if (! @file_exists($flag)) {
+        if (! ServerFiles::exists('/var/run/reboot-required')) {
             return ['restartPending' => false, 'restartPendingSince' => null, 'restartForKernel' => null];
         }
 
-        $written = @filemtime($flag);
-        $packages = self::read('/var/run/reboot-required.pkgs');
+        $written = ServerFiles::changedAt('/var/run/reboot-required');
+        $packages = ServerFiles::read('/var/run/reboot-required.pkgs');
 
         return [
             'restartPending' => true,
-            'restartPendingSince' => $written === false ? null : gmdate('Y-m-d\TH:i:s\Z', $written),
+            'restartPendingSince' => $written === null ? null : gmdate('Y-m-d\TH:i:s\Z', $written),
             'restartForKernel' => $packages === null ? null : preg_match('/^linux-(?:image|modules|base)\b/m', $packages) === 1,
         ];
     }
@@ -603,7 +515,7 @@ final class Stack
     private static function gitHead(): ?string
     {
         $git = base_path('.git');
-        $head = trim((string) self::readPath($git.'/HEAD'));
+        $head = trim((string) ServerFiles::readPath($git.'/HEAD'));
         if (! str_starts_with($head, 'ref: ')) {
             return $head === '' ? null : $head;
         }
@@ -613,12 +525,12 @@ final class Stack
             return null;
         }
 
-        $loose = self::readPath($git.'/'.$ref);
+        $loose = ServerFiles::readPath($git.'/'.$ref);
         if ($loose !== null) {
             return trim($loose);
         }
 
-        foreach (explode("\n", (string) self::readPath($git.'/packed-refs')) as $line) {
+        foreach (explode("\n", (string) ServerFiles::readPath($git.'/packed-refs')) as $line) {
             if (str_ends_with($line, ' '.$ref)) {
                 return strtok($line, ' ') ?: null;
             }
@@ -665,7 +577,7 @@ final class Stack
      */
     private static function installed(): ?array
     {
-        $list = self::readPath(self::$root.self::PACKAGES, self::PACKAGES_BYTES);
+        $list = ServerFiles::read(self::PACKAGES, self::PACKAGES_BYTES);
         if ($list === null) {
             return null;
         }
@@ -695,13 +607,11 @@ final class Stack
      */
     private static function nginxRunsInstalled(): ?bool
     {
-        $started = self::changedAt(self::NGINX_PID);
-        $program = self::$root.self::NGINX_PROGRAM;
-        clearstatcache(true, $program);
+        $started = ServerFiles::changedAt(self::NGINX_PID);
         // When the file itself was put there, not the date inside the package.
-        $installed = @is_file($program) ? @filectime($program) : false;
+        $installed = ServerFiles::placedAt(self::NGINX_PROGRAM);
 
-        return $started === null || $installed === false ? null : $started >= $installed;
+        return $started === null || $installed === null ? null : $started >= $installed;
     }
 
     /**
@@ -737,20 +647,7 @@ final class Stack
      */
     private static function packagesChangedAt(): ?int
     {
-        return self::changedAt(self::PACKAGES);
-    }
-
-    /**
-     * When a file on the server was last written, or null when it isn't there to see.
-     */
-    private static function changedAt(string $file): ?int
-    {
-        $path = self::$root.$file;
-        // PHP remembers what it last saw of a file for the life of the process: ask the disk.
-        clearstatcache(true, $path);
-        $changed = @is_file($path) ? @filemtime($path) : false;
-
-        return $changed === false ? null : $changed;
+        return ServerFiles::changedAt(self::PACKAGES);
     }
 
     /**
@@ -765,7 +662,7 @@ final class Stack
 
     private static function machineKey(): ?string
     {
-        $machine = trim((string) self::read('/etc/machine-id'));
+        $machine = trim((string) ServerFiles::read('/etc/machine-id'));
 
         return preg_match('/^[0-9a-f]{32}$/', $machine) === 1 ? hash_hmac('sha256', 'skylock-reporter', $machine) : null;
     }
@@ -800,27 +697,6 @@ final class Stack
         }
 
         return $values;
-    }
-
-    private static function read(string $path): ?string
-    {
-        return self::readPath(self::$root.$path);
-    }
-
-    /**
-     * @param  int<1, max>  $bytes  the most it reads of the file
-     */
-    private static function readPath(string $path, int $bytes = 65536): ?string
-    {
-        // open_basedir and permissions can say no: that's "couldn't measure", never a failure.
-        $contents = @is_file($path) && @is_readable($path) ? @file_get_contents($path, length: $bytes) : false;
-
-        return $contents === false ? null : $contents;
-    }
-
-    private static function exists(string $path): bool
-    {
-        return @file_exists(self::$root.$path);
     }
 
     /**

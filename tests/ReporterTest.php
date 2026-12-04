@@ -2,6 +2,7 @@
 
 use BlackAirplane\SkyLockReporter\LocalState;
 use BlackAirplane\SkyLockReporter\ScheduledTasks;
+use BlackAirplane\SkyLockReporter\ServerFiles;
 use BlackAirplane\SkyLockReporter\Stack;
 use Illuminate\Console\Events\ScheduledTaskFinished;
 use Illuminate\Console\Scheduling\Schedule;
@@ -86,14 +87,14 @@ it('says whether debug mode is on and whether the app is in production, never th
 });
 
 // A test that points the reporter at a made-up server leaves the real one for the next.
-afterEach(fn () => Stack::$root = '');
+afterEach(fn () => ServerFiles::$root = '');
 
 it('remembers the schedule and what the app runs on in a file, not in the app’s cache', function () {
     reporterConfigured();
     // The same on every machine: the web PHP note is this server's, by its key.
-    Stack::$root = sys_get_temp_dir().'/skylock-reporter-'.bin2hex(random_bytes(4));
-    @mkdir(Stack::$root.'/etc', recursive: true);
-    file_put_contents(Stack::$root.'/etc/machine-id', str_repeat('c', 32)."\n");
+    ServerFiles::$root = sys_get_temp_dir().'/skylock-reporter-'.bin2hex(random_bytes(4));
+    @mkdir(ServerFiles::$root.'/etc', recursive: true);
+    file_put_contents(ServerFiles::$root.'/etc/machine-id', str_repeat('c', 32)."\n");
     app(Schedule::class)->command('backup:run')->daily();
     Http::fake([
         'skylock.example/api/ingest/health' => Http::response(['accepted' => true, 'scheduleKnown' => true, 'stackKnown' => true], 202),
@@ -122,7 +123,7 @@ it('remembers the schedule and what the app runs on in a file, not in the app’
             'RetrievingKey:skylock-reporter:queued-outcomes', 'CacheMissed:skylock-reporter:queued-outcomes',
         ]);
 
-    exec('rm -rf '.escapeshellarg(Stack::$root));
+    exec('rm -rf '.escapeshellarg(ServerFiles::$root));
 });
 
 it('reads what the app runs on again after an hour', function () {
