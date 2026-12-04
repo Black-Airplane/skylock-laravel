@@ -156,14 +156,16 @@ it('says which programs from its list are running, since when, and when each pro
     $running = Processes::running();
 
     expect($running)->toBe([
-        ['name' => 'nginx', 'variant' => null, 'startedAt' => isoTime(BOOTED + 120), 'programChangedAt' => $placed('/usr/sbin/nginx')],
-        ['name' => 'php-fpm', 'variant' => '8.3', 'startedAt' => isoTime(BOOTED + 90), 'programChangedAt' => $placed('/usr/sbin/php-fpm8.3')],
+        ['name' => 'nginx', 'variant' => null, 'startedAt' => isoTime(BOOTED + 120), 'startedAtLatest' => isoTime(BOOTED + 120), 'programChangedAt' => $placed('/usr/sbin/nginx')],
+        // Neither PHP-FPM keeps a process id file, so a reload since can't be seen: before its oldest worker started, or no saying.
+        ['name' => 'php-fpm', 'variant' => '8.3', 'startedAt' => isoTime(BOOTED + 90), 'startedAtLatest' => isoTime(BOOTED + 91), 'programChangedAt' => $placed('/usr/sbin/php-fpm8.3')],
         // Its program isn't where the package puts it, so there's no saying when it changed.
-        ['name' => 'php-fpm', 'variant' => '8.4', 'startedAt' => isoTime(BOOTED + 95), 'programChangedAt' => null],
-        ['name' => 'mysqld', 'variant' => null, 'startedAt' => isoTime(BOOTED + 130), 'programChangedAt' => null],
-        ['name' => 'postgres', 'variant' => '17', 'startedAt' => isoTime(BOOTED + 100), 'programChangedAt' => $placed('/usr/lib/postgresql/17/bin/postgres')],
-        ['name' => 'redis-server', 'variant' => null, 'startedAt' => isoTime(BOOTED + 110), 'programChangedAt' => $placed('/usr/bin/redis-server')],
-        ['name' => 'sshd', 'variant' => null, 'startedAt' => isoTime(BOOTED + 30), 'programChangedAt' => $placed('/usr/sbin/sshd')],
+        ['name' => 'php-fpm', 'variant' => '8.4', 'startedAt' => isoTime(BOOTED + 95), 'startedAtLatest' => null, 'programChangedAt' => null],
+        ['name' => 'mysqld', 'variant' => null, 'startedAt' => isoTime(BOOTED + 130), 'startedAtLatest' => isoTime(BOOTED + 130), 'programChangedAt' => null],
+        ['name' => 'postgres', 'variant' => '17', 'startedAt' => isoTime(BOOTED + 100), 'startedAtLatest' => isoTime(BOOTED + 100), 'programChangedAt' => $placed('/usr/lib/postgresql/17/bin/postgres')],
+        ['name' => 'redis-server', 'variant' => null, 'startedAt' => isoTime(BOOTED + 110), 'startedAtLatest' => isoTime(BOOTED + 110), 'programChangedAt' => $placed('/usr/bin/redis-server')],
+        // The people signed in aren't its workers: a reload leaves them be, so they say nothing of when it was.
+        ['name' => 'sshd', 'variant' => null, 'startedAt' => isoTime(BOOTED + 30), 'startedAtLatest' => null, 'programChangedAt' => $placed('/usr/sbin/sshd')],
     ])
         // Nothing of a program that isn't on the list, and nothing of anyone's command line or environment.
         ->and(json_encode($running))->not->toContain('sentinel');
@@ -178,9 +180,37 @@ it('counts a program that loaded a new copy of itself from when it wrote its id 
     // Another program's id in nginx's file says nothing about this nginx.
     processIdFile('/run/nginx.pid', 31337, BOOTED + 9000);
 
-    expect(array_column((array) Processes::running(), 'startedAt', 'name'))->toBe([
+    $running = (array) Processes::running();
+
+    expect(array_column($running, 'startedAt', 'name'))->toBe([
         'nginx' => isoTime(BOOTED + 120),
         'php-fpm' => isoTime(BOOTED + 3690),
+    ])
+        // The file says exactly when, so the earliest and the latest are the same.
+        ->and(array_column($running, 'startedAtLatest', 'name'))->toBe(array_column($running, 'startedAt', 'name'));
+});
+
+it('says only how late a PHP-FPM that keeps no process id file can have loaded its program', function () {
+    serverProcess(1, 'systemd', 0, 1);
+    // Ondřej Surý's packages, as a Forge server has them: the process from boot, and no file written on a reload.
+    serverProcess(900, 'php-fpm8.4', 1, 90);
+    // A deploy reloaded it two hours in. PHP-FPM ended every worker first, so each one now started after.
+    serverProcess(5210, 'php-fpm8.4', 900, 7300);
+    serverProcess(5211, 'php-fpm8.4', 900, 7300);
+    serverProcess(6400, 'php-fpm8.4', 900, 9100);
+    // Another PHP-FPM's worker, and a program a worker started, say nothing of this one.
+    serverProcess(950, 'php-fpm8.3', 1, 95);
+    serverProcess(951, 'php-fpm8.3', 950, 96);
+    serverProcess(5300, 'sh', 5210, 100);
+    processIdFile('/run/php/php8.3-fpm.pid', 950, BOOTED + 95);
+    // sshd with its file, written again when it reloaded.
+    serverProcess(700, 'sshd', 1, 30);
+    processIdFile('/run/sshd.pid', 700, BOOTED + 400);
+
+    expect(array_map(fn (array $process): array => [$process['name'].$process['variant'], $process['startedAt'], $process['startedAtLatest']], (array) Processes::running()))->toBe([
+        ['php-fpm8.3', isoTime(BOOTED + 95), isoTime(BOOTED + 95)],
+        ['php-fpm8.4', isoTime(BOOTED + 90), isoTime(BOOTED + 7300)],
+        ['sshd', isoTime(BOOTED + 400), isoTime(BOOTED + 400)],
     ]);
 });
 
@@ -206,7 +236,7 @@ it('names one of two of the same program, the one that has run longest', functio
     serverProcess(1300, 'redis-server', 1, 500);
     serverProcess(1350, 'redis-server', 1, 110);
 
-    expect(Processes::running())->toBe([['name' => 'redis-server', 'variant' => null, 'startedAt' => isoTime(BOOTED + 110), 'programChangedAt' => null]]);
+    expect(Processes::running())->toBe([['name' => 'redis-server', 'variant' => null, 'startedAt' => isoTime(BOOTED + 110), 'startedAtLatest' => isoTime(BOOTED + 110), 'programChangedAt' => null]]);
 });
 
 it('leaves a container’s processes to the container', function (string $cgroup) {

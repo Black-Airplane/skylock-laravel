@@ -41,7 +41,9 @@ final class AptSources
         'pgdg' => ['at' => '/^apt\.postgresql\.org_pub_repos_apt$/', 'origin' => ['apt.postgresql.org']],
         'redis' => ['at' => '/^packages\.redis\.io_deb$/', 'origin' => ['packages.redis.io']],
         'nginx' => ['at' => '/^nginx\.org_packages_(?:mainline_)?ubuntu$/', 'origin' => ['nginx']],
-        // Ondřej Surý's PHP PPA, and no other PPA: a PPA's name can be a client's.
+        // Ondřej Surý's PHP packages at his own address, where they moved when his PPA was frozen,
+        'sury-php' => ['at' => '/^packages\.sury\.org_php$/', 'origin' => ['deb.sury.org']],
+        // and in that PPA, and no other PPA: a PPA's name can be a client's.
         'ondrej-php' => ['at' => '/^ppa\.launchpad(?:content)?\.net_ondrej_php_ubuntu$/', 'origin' => ['LP-PPA-ondrej-php']],
         // apt writes the `_` in NodeSource's own path (node_22.x) as %5f.
         'nodesource' => ['at' => '/^deb\.nodesource\.com_node%5f\d{1,2}\.x$/i', 'origin' => ['. nodistro']],

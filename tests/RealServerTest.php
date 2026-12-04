@@ -237,8 +237,10 @@ it('lists every installed package as apt has it: where its version is, and what�
 
     expect(count($apt))->toBeGreaterThan(200)
         ->and(array_slice(differencesFromApt($list, $apt), 0, 10))->toBe([])
-        // Ubuntu's archive on whichever mirror the machine uses, and the two sources CI added.
-        ->and(array_values(array_unique(array_column($list['sources'], 'id'))))->toContain('ubuntu', 'pgdg', 'redis')
+        // Ubuntu's archive on whichever mirror the machine uses, and the three sources CI added.
+        ->and(array_values(array_unique(array_column($list['sources'], 'id'))))->toContain('ubuntu', 'pgdg', 'redis', 'sury-php')
+        // The PHP-FPM CI installed from Ondřej Surý's own source is named, with its version, as that source's.
+        ->and($rows->contains(fn (array $package): bool => preg_match('/^php\d\.\d-fpm$/', $package['name']) === 1 && $package['version'] !== null && collect($package['from'])->contains(fn (int $source): bool => $list['sources'][$source]['id'] === 'sury-php')))->toBeTrue()
         // The programs CI installed from Ubuntu's archive, with a newer build waiting in a source nothing installs from.
         ->and($rows->contains(fn (array $package): bool => collect($package['newer'] ?? [])->contains(fn (array $newer): bool => in_array($list['sources'][$newer['from']]['id'], ['pgdg', 'redis'], true))))->toBeTrue()
         ->and(strlen((string) json_encode($list)))->toBeLessThan(500_000);
@@ -359,8 +361,9 @@ function systemdSays(string $unit): array
 function listedUnits(): array
 {
     $units = ['nginx|' => 'nginx', 'mysqld|' => 'mysql', 'redis-server|' => 'redis-server', 'memcached|' => 'memcached', 'sshd|' => 'ssh'];
-    foreach (glob('/run/php/php*-fpm.pid') ?: [] as $file) {
-        $version = substr(basename($file, '-fpm.pid'), 3);
+    // By systemd, not by a process id file: Ondřej Surý's PHP packages keep none.
+    preg_match_all('/^php(\d+\.\d+)-fpm\.service\b/m', serverSays("systemctl list-units 'php*-fpm.service' --state=running --no-legend --plain"), $versions);
+    foreach ($versions[1] as $version) {
         $units["php-fpm|{$version}"] = "php{$version}-fpm";
     }
     foreach (glob('/run/postgresql/*-main.pid') ?: [] as $file) {
@@ -372,7 +375,21 @@ function listedUnits(): array
 }
 
 /**
- * @return array<string, array{name: string, variant: string|null, startedAt: string, programChangedAt: string|null}>
+ * A running PHP-FPM's unit, one that keeps a process id file or one that doesn't.
+ */
+function phpFpmUnit(bool $keepsIdFile): string
+{
+    foreach (listedUnits() as $key => $unit) {
+        if (str_starts_with($key, 'php-fpm|') && file_exists("/run/php/{$unit}.pid") === $keepsIdFile) {
+            return $unit;
+        }
+    }
+
+    throw new RuntimeException('No PHP-FPM here '.($keepsIdFile ? 'keeps' : 'goes without').' a process id file.');
+}
+
+/**
+ * @return array<string, array{name: string, variant: string|null, startedAt: string, startedAtLatest: string|null, programChangedAt: string|null}>
  */
 function reporterSeesRunning(): array
 {
@@ -419,8 +436,17 @@ it('says since when each program on its list has run, as systemd and ps do', fun
         ->and(array_keys($running))->toEqualCanonicalizing(array_keys($units));
 
     foreach ($units as $key => $unit) {
-        expect(abs(strtotime($running[$key]['startedAt']) - systemdSays($unit)['started']))->toBeLessThanOrEqual(2, $unit);
+        $started = strtotime($running[$key]['startedAt']);
+        $latest = strtotime((string) $running[$key]['startedAtLatest']);
+
+        expect(abs($started - systemdSays($unit)['started']))->toBeLessThanOrEqual(2, $unit);
+        // Exactly when, but for a PHP-FPM that keeps no process id file: no later than its first workers, started with it.
+        str_starts_with($key, 'php-fpm|') && ! file_exists("/run/php/{$unit}.pid")
+            ? expect($latest)->toBeGreaterThanOrEqual($started, $unit)->toBeLessThanOrEqual($started + 5, $unit)
+            : expect($latest)->toBe($started, $unit);
     }
+    // CI has both: Ubuntu's own PHP-FPM, which keeps the file, and Ondřej Surý's, as a Forge server has it.
+    expect(phpFpmUnit(keepsIdFile: true))->not->toBe(phpFpmUnit(keepsIdFile: false));
 });
 
 it('says when each running program was put on the server, as stat does', function () {
@@ -432,8 +458,8 @@ it('says when each running program was put on the server, as stat does', functio
     }
 });
 
-it('counts a program from its reload when it loads its program again in the same process', function (string $pattern) {
-    $unit = (string) current(preg_grep($pattern, listedUnits()) ?: []);
+it('counts a program from its reload when it loads its program again in the same process', function (string $program) {
+    $unit = $program === 'sshd' ? 'ssh' : phpFpmUnit(keepsIdFile: true);
     $key = (string) array_search($unit, listedUnits(), true);
     $before = systemdSays($unit);
     sleep(2);
@@ -441,11 +467,36 @@ it('counts a program from its reload when it loads its program again in the same
 
     serverSays('sudo systemctl reload '.escapeshellarg($unit));
     sleep(2);
+    $process = reporterSeesRunning()[$key];
 
     // The same process, started when it was, and running the program as it is now.
     expect(systemdSays($unit))->toBe($before)
-        ->and(strtotime(reporterSeesRunning()[$key]['startedAt']))->toBeGreaterThanOrEqual($reloaded)->toBeLessThanOrEqual(time());
-})->with(['PHP-FPM' => '/^php.*-fpm$/', 'sshd' => '/^ssh$/']);
+        ->and(strtotime($process['startedAt']))->toBeGreaterThanOrEqual($reloaded)->toBeLessThanOrEqual(time())
+        ->and($process['startedAtLatest'])->toBe($process['startedAt']);
+})->with(['PHP-FPM that keeps a process id file' => 'php-fpm', 'sshd' => 'sshd']);
+
+it('says a PHP-FPM that keeps no process id file reloaded no later than its oldest worker started', function () {
+    $unit = phpFpmUnit(keepsIdFile: false);
+    $key = (string) array_search($unit, listedUnits(), true);
+    $before = systemdSays($unit);
+    sleep(2);
+    $reloaded = time();
+
+    serverSays('sudo systemctl reload '.escapeshellarg($unit));
+    sleep(3);
+    $process = reporterSeesRunning()[$key];
+    fwrite(STDERR, '
+Reloaded without a process id file: '.json_encode($process).'
+');
+
+    // The same process, and nothing on the server says when it loaded its program again: only that every worker started since.
+    // A worker's start is counted from when the server booted, which can be a second or two off the clock.
+    expect(systemdSays($unit))->toBe($before)
+        ->and(file_exists("/run/php/{$unit}.pid"))->toBeFalse()
+        ->and(abs(strtotime($process['startedAt']) - $before['started']))->toBeLessThanOrEqual(2)
+        ->and($before['started'])->toBeLessThan($reloaded - 10)
+        ->and(strtotime((string) $process['startedAtLatest']))->toBeGreaterThanOrEqual($reloaded - 2)->toBeLessThanOrEqual(time() + 2);
+});
 
 it('counts the packages apt-mark says are held', function () {
     $held = fn (): int => count(array_filter(explode("\n", serverSays('apt-mark showhold'))));

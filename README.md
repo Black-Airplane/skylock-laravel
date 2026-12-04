@@ -72,7 +72,9 @@ From 0.7 the reporter says more about the server than what the app itself uses. 
 - **Which of nine programs are running, since when, and when each one's program on disk was last replaced:** `nginx`, `php-fpm`, `mysqld`, `mariadbd`, `postgres`, `redis-server`, `valkey-server`, `memcached` and `sshd`, and nothing else. An upgrade replaces the program, and what's running stays the old one until it's restarted, so the two times together show a fix that's installed and not yet at work.
   - The main process of each, from what the kernel says about it (`/proc/<id>/stat`). The reporter never reads a process's command line or environment.
   - PHP-FPM and PostgreSQL also say which version (`8.4`, `17`), since a server can run several.
-  - PHP-FPM and sshd load a new program on reload without becoming a new process, and write their process id file again when they do. So a program counts as running from the later of when its process started and when it last wrote that file.
+  - "Since when" is two times, `startedAt` and `startedAtLatest`: the earliest and the latest the process can have started running the program it runs now. They're the same whenever the reporter can tell exactly, which is nearly always.
+  - PHP-FPM and sshd load a new program on reload without becoming a new process. One that keeps a process id file writes it again when it does, so it counts as running from the later of when its process started and when it last wrote that file.
+  - Ondřej Surý's PHP packages, which a Laravel Forge server has, keep no process id file, and a reload leaves nothing else behind that says when it happened. For that PHP-FPM `startedAt` is when its process started, and `startedAtLatest` is when its oldest worker did: PHP-FPM ends every worker before it loads its program again, so it last loaded it no later than that. It's null when it has no workers, and for an sshd without the file. A reload of that PHP-FPM is read within the hour, not the minute, unless a deploy comes with it.
   - A process inside a container on the server isn't counted. Two of the same program count once, as the one that has run longest.
   - Null when it can't see other users' processes (a server that hides them, `hidepid`).
 - **How many programs were installed by hand:** what's in `/usr/local/bin` and `/usr/local/sbin` that no package owns, by dpkg's lists of each package's files. Nothing installed that way is in the package manager's list, so nothing says when it needs an update. A count, never a name.
@@ -87,7 +89,7 @@ One rule decides what leaves the server: **a name is sent only when it's already
   - Ubuntu's archive, on Canonical's own hosts (a cloud's regional copy included) and the mirrors DigitalOcean, Linode and kernel.org run;
   - Ubuntu Pro;
   - PostgreSQL's (`apt.postgresql.org`), Redis's (`packages.redis.io`), nginx's (`nginx.org`), MySQL's, MariaDB's, Docker's and NodeSource's own;
-  - Ondřej Surý's PHP PPA, and no other PPA, because a PPA's name can be a client's.
+  - Ondřej Surý's PHP packages, at his own address (`packages.sury.org/php`) and in the PPA they moved from. No other PPA, because a PPA's name can be a client's.
 
   Each was checked against the source itself before it was added.
 
@@ -191,6 +193,14 @@ composer test      # Pest, on Orchestra Testbench
 composer lint      # Pint
 composer analyse   # PHPStan (Larastan), level 8
 ```
+
+CI holds what the reporter reads of a server against the server's own tools, on a test machine (`tests/RealServerTest.php`). For a real server, where those tests can't run, `tests/RealServer/server-says.sh` prints what its own tools say, to hold against what SkyLock shows for it. It changes nothing and needs no sudo:
+
+```bash
+ssh forge@<server> 'bash -s' < tests/RealServer/server-says.sh
+```
+
+Unlike the reporter it prints names (every package source's address, and the programs installed by hand), so read it before you share it.
 
 ## Security
 
