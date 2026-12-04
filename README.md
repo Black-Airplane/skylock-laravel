@@ -38,7 +38,7 @@ Only these, and nothing else:
   - Failed jobs in the last hour.
   - Disk used, as a percentage.
   - Results from [spatie/laravel-health](https://github.com/spatie/laravel-health), if it's installed: name and status only.
-- **What the app runs on, when it changes** (read at most once an hour, again within a minute of a deploy, a change to the server's packages or an nginx restart, and straight away when someone asks SkyLock to check again; SkyLock asks for it when it doesn't have the latest):
+- **What the app runs on, when it changes** (read at most once an hour, again within a minute of a deploy, a change to the server's packages or a restart of nginx or another program on its list, and straight away when someone asks SkyLock to check again; SkyLock asks for it when it doesn't have the latest):
   - The operating system's ID and version (`ubuntu`, `22.04`) and whether it's a container.
   - On Debian and Ubuntu: how many security updates are waiting, whether a restart is needed to finish installing updates (since when, and whether it's for a new kernel: a yes or no, never package names), which kernel is running (Ubuntu: its build and flavour), whether security updates install themselves, and whether Ubuntu Pro's extended support is on.
   - How the waiting security updates are counted, on Ubuntu: installed packages with a newer version in the release's security pocket (`noble-security`), from the package manager's own list of what's installed (`/var/lib/dpkg/status`) and apt's saved lists of what Ubuntu's archive offers (`/var/lib/apt/lists`). Ubuntu's own count (update-notifier's, in the login message) also counts packages that aren't installed but that a full upgrade would add, which unattended upgrades never install, so it can stay above zero on a server missing no fix. Every package's entry is read on the server; only the count leaves it, never a name or a version. Where apt keeps its lists compressed, or they can't be read, Ubuntu's count is sent instead. Debian: the count update-notifier keeps, where it's installed.
@@ -51,12 +51,40 @@ Only these, and nothing else:
   - The hosting, from a fixed list (`laravel-cloud`, `forge`, `vapor`, `render`…).
   - A server key: a hash of the machine id, the same for every app on the server, so SkyLock can tell which apps share one. The machine id itself never leaves the server.
   - Whether an error monitor (Sentry, Bugsnag, Flare, Honeybadger, Rollbar, Nightwatch) is configured: one boolean.
+  - From 0.7, on a Debian or Ubuntu server (not in a container), what the server itself is doing. See [The server](#the-server).
+  - From 0.7, wherever the app runs, what a deploy left in it that production doesn't need. See [The app's install](#the-apps-install).
 
   It reads plain files and asks PHP and the app's own connections; it never runs a command. Anything it can't read is sent as nothing.
 - **When your schedule changes:** each scheduled task's cron expression, time zone, a label and a key that's a hash of its full command. The label is the task's `->description()` if it has one. Otherwise it's a single name taken from the command and nothing else: the artisan command (`backup:run`) or the program's file name (`sync.sh`), never a variable set in front of it, a path, a URL or an argument; a command with no plain name is "Scheduled task". Tasks limited to other environments (`->environments('production')` on staging) are left out: they never run there.
 - **When a scheduled task starts, finishes or fails:** its key, and how long it took, sent with the next minute report (see [Task events](#task-events)). A task that repeats within the minute (`everyFifteenSeconds()` and the like) is reported for its first run each minute, every failure, and the first success after one.
 - **When the scheduler skips a task that was due:** its key, and why, as one of three words: `condition` (its own `when()`, `skip()`, `between()` or the like said not to run), `overlapping` (an earlier run still holds its `withoutOverlapping()` lock) or `paused` (`schedule:pause`). Laravel says only that it skipped the task, so the reporter asks what Laravel asked, in the same order. SkyLock counts only `condition` as on time; a held lock or a paused schedule still makes the task late, with that as the cause. A skip it can't explain (the cache can't be read) isn't sent, so the task goes late as it always did. A task that repeats within the minute has its skips sent once a minute, and again when the reason changes.
 - **When the queued work a scheduled task started finishes or fails:** the same events, noted by the queue worker and sent with the next minute report. See [Queued jobs](#queued-jobs).
+
+### The server
+
+From 0.7 the reporter says more about the server than what the app itself uses. All of it is read from files any user can read. SkyLock shows it and doesn't judge it yet.
+
+- **Whether automatic updates ran.** Being switched on doesn't say they did. Three days, from the stamp files apt keeps for itself in `/var/lib/apt/periodic`: when apt last refreshed its lists, when an automatic update last ran to its end, and when the daily job last finished without an error. Days, not times.
+- **How many installed packages are held back from updates** (`apt-mark hold`), from dpkg's own list. A count, never a name.
+- **The TCP ports the server listens on, and where each is bound:** a port number and one of four words, `loopback` (this server only), `private`, `public` or `any` (every address). From the kernel's own table (`/proc/net/tcp` and `tcp6`). Never an address, and never what listens there, which the table doesn't say. A port in the range Linux hands out to programs that didn't ask for one, bound on this server only, is left out. Listening isn't reachable: a firewall in front of the server decides that, and the reporter can't see one.
+- **Whether ufw is switched on,** from `/etc/ufw/ufw.conf`. Not installed is off. It says nothing of a firewall in front of the server.
+- **Which of nine programs are running, since when, and when each one's program on disk was last replaced:** `nginx`, `php-fpm`, `mysqld`, `mariadbd`, `postgres`, `redis-server`, `valkey-server`, `memcached` and `sshd`, and nothing else. An upgrade replaces the program, and what's running stays the old one until it's restarted, so the two times together show a fix that's installed and not yet at work.
+  - The main process of each, from what the kernel says about it (`/proc/<id>/stat`). The reporter never reads a process's command line or environment.
+  - PHP-FPM and PostgreSQL also say which version (`8.4`, `17`), since a server can run several.
+  - PHP-FPM and sshd load a new program on reload without becoming a new process, and write their process id file again when they do. So a program counts as running from the later of when its process started and when it last wrote that file.
+  - A process inside a container on the server isn't counted. Two of the same program count once, as the one that has run longest.
+  - Null when it can't see other users' processes (a server that hides them, `hidepid`).
+- **How many programs were installed by hand:** what's in `/usr/local/bin` and `/usr/local/sbin` that no package owns, by dpkg's lists of each package's files. Nothing installed that way is in the package manager's list, so nothing says when it needs an update. A count, never a name.
+
+### The app's install
+
+- **How many dev-only Composer packages are installed** (`require-dev`, which `composer install --no-dev` leaves out), from Composer's own record. Of those, the ones that are development tools on a fixed list are named: `debugbar`, `ignition`, `telescope`, `clockwork`, `web-tinker`, `ray`, `dusk`, `phpunit`, `sail` and `boost`. No other package is named.
+- **Telescope, Horizon and Pulse, when the app has them.** For each: whether its pages are registered, whether it's at the address it ships with (a yes or no, never the address), and what its own permission check answers a visitor nobody has signed in as.
+  - Each of the three decides who gets in with a check the app defines (`Telescope::auth()`, `Horizon::auth()`, the `viewPulse` gate). The reporter asks that check, inside the app, what a visitor's request would ask it: nobody signed in, from an address that isn't the server's. It requests nothing from outside and loads no page.
+  - The answer is yes, no, or null. Null when the check fails without someone signed in, or when the app has put its own middleware on the dashboard, because then the check isn't what decides.
+  - It isn't whether anyone can reach the dashboard. A login in front of it, a firewall or a proxy may still stop them.
+  - CI asks the real Telescope, Horizon and Pulse on Laravel 11, 12 and 13, and holds each answer against what a visitor's request gets.
+- **What's at the top of `public/`** besides the app's own files: whether there's an environment file (`.env`, `.env.backup`) or a `.git` folder, how many PHP files besides `index.php`, how many database dumps and archives (by how their names end: `.sql`, `.zip`, `.tar.gz` and the like), and which of four tools by the name each is usually left under: `adminer`, `phpinfo`, `phpmyadmin` and `tinyfilemanager`. Only the top of the folder is listed, no file is opened, and no file's name is sent.
 
 ### Task events
 
@@ -82,7 +110,7 @@ Workers don't wait on SkyLock. A worker notes how the work went in the app's cac
 
 The payload gains a `skylock` entry (the task key, a random run id, and how far out the job is). The scheduler and the workers note a run's progress in the app's cache for up to two days, so both need the same cache store, as Laravel's scheduler already does for its own locks.
 
-It never sends error messages, exception text, hostnames, addresses, connection names, queries, environment variables (names or values), command arguments or anything a user entered. It sends over https only (an `http://` address is refused outside the `local` and `testing` environments, so the token never crosses a network unencrypted) and never follows a redirect. The minute report gives SkyLock ten seconds to answer, and the reporter never throws. Where task events are still sent from inside the scheduler (see [Task events](#task-events)), one is given up on after three seconds, and after one doesn't get through, tasks that run again within two minutes skip SkyLock for a minute (their next run reports them): an unreachable SkyLock costs your scheduler about one timeout a minute, however many tasks it runs. Failures, and tasks that run less often, are always sent.
+It never sends error messages, exception text, hostnames, addresses, connection names, queries, environment variables (names or values), command arguments, a file's name or anything a user entered. It sends over https only (an `http://` address is refused outside the `local` and `testing` environments, so the token never crosses a network unencrypted) and never follows a redirect. The minute report gives SkyLock ten seconds to answer, and the reporter never throws. Where task events are still sent from inside the scheduler (see [Task events](#task-events)), one is given up on after three seconds, and after one doesn't get through, tasks that run again within two minutes skip SkyLock for a minute (their next run reports them): an unreachable SkyLock costs your scheduler about one timeout a minute, however many tasks it runs. Failures, and tasks that run less often, are always sent.
 
 ## When SkyLock stops accepting the token
 

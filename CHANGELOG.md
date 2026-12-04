@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.7.0 (unreleased)
+
+The reporter says what the server itself is doing, not only what the app uses, and what a deploy left in the app that production doesn't need. SkyLock shows all of it and judges none of it yet.
+
+- **Whether automatic updates ran,** which being switched on doesn't say: the days apt last refreshed its lists, an automatic update last ran to its end, and the daily job last finished without an error. And how many installed packages are held back from updates.
+- **The TCP ports the server listens on, and where each is bound:** this server only, a private address, a public one, or every address. Never an address. Listening isn't reachable, which only a look from outside can say.
+- **Whether ufw is switched on.**
+- **Which of nine programs are running, since when, and when each one's program was last replaced:** nginx, PHP-FPM, MySQL, MariaDB, PostgreSQL, Redis, Valkey, memcached and sshd. A restart of any of them is read within a minute, as an nginx restart already was.
+- **How many programs in `/usr/local/bin` and `/usr/local/sbin` no package owns.**
+- **How many dev-only Composer packages are installed,** and which of them are tools on a fixed list (Debugbar, Ignition, Telescope and seven more).
+- **What Telescope, Horizon and Pulse's own permission checks answer a visitor nobody has signed in as,** asked inside the app. Nothing is requested from outside.
+- **What's at the top of `public/`** that the app didn't put there: an environment file, a `.git` folder, PHP files besides `index.php`, database dumps and archives, and four known tools. Counts and kinds, never a file's name.
+- Still plain files only, and still no command run. The server facts are for Debian and Ubuntu servers and are left out in a container. The rest works wherever the app runs.
+- The time the minute report has for sending now starts after it has read the server, which takes a moment after a deploy or an upgrade.
+- CI holds each server fact against the server's own tools on Ubuntu 22.04 and 24.04 (`ss`, systemd and `ps`, `apt-mark`, `ufw`, `dpkg`), and asks the real Telescope, Horizon and Pulse on Laravel 11, 12 and 13.
+- Needs a SkyLock from December 4, 2026 to be shown. An older one takes the report and ignores what's new.
+
 ## 0.6.3
 
 Laravel 11 is supported again, so an app still on it can be watched while it's upgraded.

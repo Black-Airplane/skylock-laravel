@@ -109,6 +109,19 @@ final class ServerFiles
     }
 
     /**
+     * The names at the top of a folder at a path as given (one of the
+     * app's own), without `.` and `..`. Null when it couldn't look.
+     *
+     * @return list<string>|null
+     */
+    public static function namesIn(string $folder): ?array
+    {
+        $names = @is_dir($folder) ? @scandir($folder) : false;
+
+        return is_array($names) ? array_values(array_diff($names, ['.', '..'])) : null;
+    }
+
+    /**
      * Calls $each with every entry of a list in the format dpkg and apt
      * share (a field a line, an empty line between entries) that names a
      * package, its architecture and its version, with those fields and its

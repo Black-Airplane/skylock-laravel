@@ -64,8 +64,10 @@ jobs:
         run: vendor/bin/phpstan analyse --memory-limit=1G --no-progress
 
   real-server:
-    # The security count and version order, held against apt itself on a real Ubuntu (tests/RealServerTest.php).
-    name: Against apt, Ubuntu ${{ matrix.ubuntu }}
+    # What the reporter reads of a server, held against the server's own tools on a real Ubuntu
+    # (tests/RealServerTest.php): apt for the security count and version order, ss for what
+    # listens, systemd and ps for what runs, apt-mark, ufw and dpkg for the rest.
+    name: Against a real server, Ubuntu ${{ matrix.ubuntu }}
     runs-on: ubuntu-${{ matrix.ubuntu }}
     strategy:
       fail-fast: false
@@ -88,7 +90,49 @@ jobs:
           sudo apt-get install -y -qq python3-apt
           ls -l /var/lib/apt/lists | grep -- '-security_'
 
+      - name: The programs a server runs, started, and automatic updates run once
+        run: |
+          sudo apt-get install -y -qq nginx mysql-server postgresql redis-server memcached php-fpm openssh-server unattended-upgrades update-notifier-common ufw
+          fpm="$(systemctl list-unit-files 'php*-fpm.service' --no-legend | awk '{print $1}' | head -1)"
+          sudo systemctl restart nginx mysql postgresql redis-server memcached ssh "$fpm"
+          sudo apt-get update -qq
+          sudo unattended-upgrade --dry-run
+          systemctl is-active nginx mysql postgresql redis-server memcached ssh "$fpm"
+          ls -l /var/lib/apt/periodic /run/*.pid /run/*/*.pid
+
       - name: Test
         run: vendor/bin/pest tests/RealServerTest.php
         env:
           SKYLOCK_REAL_SERVER: '1'
+
+  dashboards:
+    # What Telescope, Horizon and Pulse's own checks answer a visitor, asked of the real packages
+    # and held against what a visitor's request gets (tests/RealDashboardsTest.php).
+    name: Against Telescope, Horizon and Pulse, Laravel ${{ matrix.laravel }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        laravel: ['11', '12', '13']
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          coverage: none
+
+      - name: Install Laravel ${{ matrix.laravel }} with the dashboards
+        run: |
+          # As in the tests job: apps on Laravel 11 keep the release they have locked.
+          if [ "${{ matrix.laravel }}" = "11" ]; then composer config audit.block-insecure false; fi
+          composer require "illuminate/console:^${{ matrix.laravel }}.0" "illuminate/http:^${{ matrix.laravel }}.0" "illuminate/support:^${{ matrix.laravel }}.0" --no-update --no-interaction
+          # Any release of each, so Composer picks the newest one this Laravel can run.
+          composer require --dev "laravel/telescope:^5.0" "laravel/horizon:^5.0" "laravel/pulse:^1.0" --no-update --no-interaction
+          composer update --prefer-dist --no-interaction --no-progress
+          composer show 'laravel/*'
+
+      - name: Test
+        run: vendor/bin/pest tests/RealDashboardsTest.php
+        env:
+          SKYLOCK_DASHBOARDS: '1'
