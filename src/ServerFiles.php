@@ -124,14 +124,15 @@ final class ServerFiles
     /**
      * Calls $each with every entry of a list in the format dpkg and apt
      * share (a field a line, an empty line between entries) that names a
-     * package, its architecture and its version, with those fields and its
-     * status. It reads a few megabytes at a time, whole entries only.
+     * package, its architecture and its version, with those fields, its
+     * status and the source package it was built from when the entry says.
+     * It reads a few megabytes at a time, whole entries only.
      *
      * False when it couldn't read the whole file, or the file changed while
      * it read (apt writes a new list beside the old and moves it into
      * place): a count from part of a list could leave a package out.
      *
-     * @param  callable(array{Package: string, Architecture: string, Version: string, Status?: string}): void  $each
+     * @param  callable(array{Package: string, Architecture: string, Version: string, Status?: string, Source?: string}): void  $each
      */
     public static function eachEntry(string $path, callable $each): bool
     {
@@ -171,11 +172,11 @@ final class ServerFiles
     }
 
     /**
-     * @param  callable(array{Package: string, Architecture: string, Version: string, Status?: string}): void  $each
+     * @param  callable(array{Package: string, Architecture: string, Version: string, Status?: string, Source?: string}): void  $each
      */
     private static function entries(string $text, callable $each): void
     {
-        preg_match_all('/^(Package|Architecture|Version|Status): *(\S.*?) *$/m', $text, $fields, PREG_SET_ORDER);
+        preg_match_all('/^(Package|Architecture|Version|Status|Source): *(\S.*?) *$/m', $text, $fields, PREG_SET_ORDER);
 
         /** @var array<string, string> $entry */
         $entry = [];

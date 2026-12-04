@@ -117,6 +117,12 @@ function ubuntuServer(): void
     serverFile('/usr/local/bin/sentinel-tool', 'a program someone downloaded');
     serverFile('/usr/local/bin/composer', 'another');
     serverFile('/var/lib/dpkg/info/sentinel-client-billing-agent.list', "/.\n/opt\n/opt/sentinel-agent\n/usr/share/doc/sentinel-client-billing-agent\n");
+    // What its sources offer: Ubuntu's archive, nginx's own, and two of the client's own that must never be named.
+    packageSource('archive.ubuntu.com_ubuntu', 'jammy', 'main', 'Ubuntu', listEntry('adduser', '3.137ubuntu1', 'all')."\n".listEntry('zlib1g', '1:1.3.dfsg-3.1ubuntu2', builtFrom: 'zlib'));
+    packageSource('archive.ubuntu.com_ubuntu', 'jammy-updates', 'main', 'Ubuntu', listEntry('zlib1g', '1:1.3.dfsg-3.1ubuntu2.3', builtFrom: 'zlib (1:1.3.dfsg-3.1ubuntu2.3)'));
+    packageSource('nginx.org_packages_ubuntu', 'jammy', 'nginx', 'nginx', listEntry('nginx', '1.28.1-1~jammy')."\n".listEntry('nginx', '1.28.2-1~jammy'), release: 'Release', lineEnd: "\r\n");
+    packageSource('apt.sentinel-client.example_ubuntu', 'jammy', 'main', 'Ubuntu', listEntry('sentinel-client-billing-agent', '4.2.0-sentinel1'));
+    packageSource('ppa.launchpadcontent.net_sentinel-client_tools_ubuntu', 'jammy', 'main', 'LP-PPA-sentinel-client-tools', listEntry('sentinel-client-billing-agent', '4.3.0-sentinel1'));
 }
 
 /**
@@ -205,9 +211,28 @@ function securityPocket(string $entries, string $component = 'main', string $arc
  * One entry of a list apt saves from a source. Its description goes on
  * over lines that start with a space, as long ones do.
  */
-function listEntry(string $package, string $version, string $architecture = 'amd64'): string
+function listEntry(string $package, string $version, string $architecture = 'amd64', ?string $builtFrom = null): string
 {
-    return "Package: {$package}\nArchitecture: {$architecture}\nVersion: {$version}\nPriority: optional\nSection: libs\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nDescription: sentinel-description of {$package}\n Package: not a field, part of the description\n .\n Version: 0.0\n";
+    return "Package: {$package}\nArchitecture: {$architecture}\nVersion: {$version}\n".($builtFrom === null ? '' : "Source: {$builtFrom}\n")."Priority: optional\nSection: libs\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nDescription: sentinel-description of {$package}\n Package: not a field, part of the description\n .\n Version: 0.0\n";
+}
+
+/**
+ * apt's saved list of what one source offers, for one suite, component and
+ * architecture, beside the release file that says whose it is. `$at` is the
+ * source's host and path as apt writes them into the file's name.
+ */
+function packageSource(string $at, string $suite, string $component, string $origin, string $entries, string $architecture = 'amd64', string $release = 'InRelease', string $lineEnd = "\n"): void
+{
+    serverFile("/var/lib/apt/lists/{$at}_dists_{$suite}_{$release}", implode($lineEnd, ['-----BEGIN PGP SIGNED MESSAGE-----', 'Hash: SHA512', '', "Origin: {$origin}", "Label: {$origin}", "Suite: {$suite}", 'Codename: sentinel-codename', '']));
+    serverFile("/var/lib/apt/lists/{$at}_dists_{$suite}_{$component}_binary-{$architecture}_Packages", $entries);
+}
+
+/**
+ * One installed package, as dpkg's own list has it.
+ */
+function installedPackage(string $package, string $version, string $architecture = 'amd64', string $status = 'install ok installed'): string
+{
+    return "Package: {$package}\nStatus: {$status}\nPriority: optional\nSection: sentinel-section\nInstalled-Size: 1340\nMaintainer: Sentinel Ops <ops@sentinel-client.example>\nArchitecture: {$architecture}\nSource: sentinel-source-package\nVersion: {$version}\nDescription: sentinel-description of {$package}\n";
 }
 
 /**

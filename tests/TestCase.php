@@ -23,7 +23,7 @@ abstract class TestCase extends Orchestra
 
     protected function tearDown(): void
     {
-        foreach (['', '.noted', '.kept'] as $file) {
+        foreach (['', '.noted', '.kept', '.packages'] as $file) {
             @unlink(LocalState::$path.$file);
         }
         LocalState::$path = null;

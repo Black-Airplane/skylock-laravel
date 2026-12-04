@@ -1,5 +1,6 @@
 <?php
 
+use BlackAirplane\SkyLockReporter\Packages;
 use BlackAirplane\SkyLockReporter\ServerFiles;
 use BlackAirplane\SkyLockReporter\TaskEvents;
 use BlackAirplane\SkyLockReporter\WebRuntime;
@@ -23,6 +24,16 @@ const SENT = [
         'phpVersion', 'laravelVersion', 'packageVersion', 'debug', 'production', 'errorMonitoring',
         'checks.*.name', 'checks.*.status', 'checks.*.value', 'checks.*.unit',
         'stackHash', 'stackCollectedAt',
+        // From 0.7: the hash of the server's package list as it was last sent, to ask whether SkyLock has it.
+        'packagesHash',
+    ],
+    // From 0.7, an Ubuntu server's packages: only the ones a public source carries are named.
+    'PUT packages' => [
+        'schema',
+        'sources.*.id', 'sources.*.suite', 'sources.*.component',
+        'packages.*.name', 'packages.*.version', 'packages.*.arch', 'packages.*.from', 'packages.*.from.*', 'packages.*.sourcePackage',
+        'packages.*.newer.*.from', 'packages.*.newer.*.version', 'packages.*.held',
+        'unlisted', 'unknownSources',
     ],
     'PUT stack' => [
         'schema',
@@ -82,9 +93,12 @@ afterEach(function () {
     exec('rm -rf '.escapeshellarg($this->root));
 });
 
-it('sends these fields to these five places, and nothing else', function () {
+it('sends these fields to these six places, and nothing else', function () {
     reporterConfigured();
     ubuntuServer();
+    // The client's own rebuild of a public package: its name is public, its version isn't.
+    serverFile('/var/lib/dpkg/status', packageList(packageEntry('nginx', '1.28.1-1~jammy', 'NGINX Packaging <nginx-packaging@f5.com>'), packageEntry('zlib1g-dev', '1:1.3.dfsg-3.1sentinel2', 'Sentinel Ops <ops@sentinel-client.example>', 'hold ok installed')));
+    packageSource('archive.ubuntu.com_ubuntu', 'jammy-security', 'main', 'Ubuntu', listEntry('zlib1g-dev', '1:1.3.dfsg-3.1ubuntu2.3', builtFrom: 'zlib'));
     config(['cache.default' => 'file', 'sentry.dsn' => 'https://sentinel-dsn@o1.ingest.sentry.io/1', 'app.key' => 'base64:sentinel-app-key']);
     // Everything a web request carries, none of which may leave the app.
     request()->server->set('SERVER_SOFTWARE', 'nginx/1.28.1 sentinel-build-host');
@@ -95,7 +109,7 @@ it('sends these fields to these five places, and nothing else', function () {
     $schedule->exec('API_KEY=sentinel-variable /home/forge/sentinel-path/bin/sync.sh')->hourly();
     $batches = new ArrayObject(['taken' => false]);
     Http::fake(fn (Request $request) => str_ends_with($request->url(), '/api/ingest/health')
-        ? Http::response(['accepted' => true, 'scheduleKnown' => false, 'stackKnown' => false, 'taskEventBatches' => $batches['taken']], 202)
+        ? Http::response(['accepted' => true, 'scheduleKnown' => false, 'stackKnown' => false, 'packagesKnown' => false, 'taskEventBatches' => $batches['taken']], 202)
         : Http::response(['accepted' => true, 'known' => true], 202));
     $task = collect($schedule->events())->first(fn ($event): bool => str_contains((string) $event->command, 'backup:run'));
     $runs = function () use ($task): void {
@@ -117,7 +131,9 @@ it('sends these fields to these five places, and nothing else', function () {
     $sent = Http::recorded()->map(fn (array $pair): Request => $pair[0]);
     $to = fn (Request $request): string => $request->method().' '.str_replace('https://skylock.example/api/ingest/', '', $request->url());
 
-    expect($sent->map($to)->unique()->sort()->values()->all())->toBe(collect(array_keys(SENT))->sort()->values()->all());
+    // Which system this is comes from /etc, which is Linux only: anywhere else there's no package list to send.
+    $places = collect(array_keys(SENT))->reject(fn (string $place): bool => $place === 'PUT packages' && PHP_OS_FAMILY !== 'Linux');
+    expect($sent->map($to)->unique()->sort()->values()->all())->toBe($places->sort()->values()->all());
 
     foreach ($sent as $request) {
         expect(array_diff(fieldsIn($request->data()), SENT[$to($request)]))->toBe([], $to($request))
@@ -132,6 +148,9 @@ it('sends these fields to these five places, and nothing else', function () {
     $first = fn (string $place): array => $sent->first(fn (Request $request): bool => $to($request) === $place)->data();
     expect(array_keys($first('POST health')))->toBe(['phpVersion', 'laravelVersion', 'packageVersion', 'debug', 'production', 'errorMonitoring', 'checks', 'stackHash', 'stackCollectedAt'])
         ->and(array_keys($first('PUT stack')))->toBe(['schema', 'os', 'patching', 'php', 'installed', 'laravel', 'database', 'cache', 'deployedCommit', 'hosting', 'serverKey', 'errorMonitoring', 'server', 'app', 'collectedAt'])
+        ->and(array_keys($sent->last(fn (Request $request): bool => $to($request) === 'POST health')->data()))->toBe(PHP_OS_FAMILY === 'Linux'
+            ? ['phpVersion', 'laravelVersion', 'packageVersion', 'debug', 'production', 'errorMonitoring', 'checks', 'stackHash', 'stackCollectedAt', 'packagesHash']
+            : ['phpVersion', 'laravelVersion', 'packageVersion', 'debug', 'production', 'errorMonitoring', 'checks', 'stackHash', 'stackCollectedAt'])
         ->and(array_keys($first('PUT schedule')))->toBe(['tasks'])
         ->and(collect($first('PUT schedule')['tasks'])->pluck('label')->all())->toBe(['backup:run', 'sync.sh'])
         ->and($sent->filter(fn (Request $request): bool => $to($request) === 'POST task-events')->map(fn (Request $request): array => array_keys($request->data()))->values()->all())->toBe([
@@ -148,6 +167,31 @@ it('sends these fields to these five places, and nothing else', function () {
             ['id', 'key', 'event'],
             ['id', 'key', 'event', 'reason'],
         ]);
+});
+
+it('sends these fields about an Ubuntu server’s packages, and nothing else', function () {
+    // Called directly, so it's checked on any system.
+    ubuntuServer();
+    serverFile('/var/lib/dpkg/status', packageList(packageEntry('nginx', '1.28.1-1~jammy', 'NGINX Packaging <nginx-packaging@f5.com>'), packageEntry('zlib1g-dev', '1:1.3.dfsg-3.1sentinel2', 'Sentinel Ops <ops@sentinel-client.example>', 'hold ok installed')));
+    packageSource('archive.ubuntu.com_ubuntu', 'jammy-security', 'main', 'Ubuntu', listEntry('zlib1g-dev', '1:1.3.dfsg-3.1ubuntu2.3', builtFrom: 'zlib'));
+
+    $list = (array) Packages::list();
+
+    expect(array_diff(fieldsIn($list), SENT['PUT packages']))->toBe([])
+        // Every field there is, so none is added without this test hearing of it.
+        ->and(array_diff(SENT['PUT packages'], fieldsIn($list)))->toBe([])
+        ->and(array_keys($list))->toBe(['schema', 'sources', 'packages', 'unlisted', 'unknownSources'])
+        ->and(json_encode($list))->not->toContain('sentinel')
+        ->and($list['packages'])->toBe([
+            // Sources in order: nginx's own, then Ubuntu's security, updates and release pockets.
+            ['name' => 'adduser', 'version' => '3.137ubuntu1', 'arch' => 'amd64', 'from' => [3]],
+            ['name' => 'nginx', 'version' => '1.28.1-1~jammy', 'arch' => 'amd64', 'from' => [0], 'newer' => [['from' => 0, 'version' => '1.28.2-1~jammy']]],
+            ['name' => 'zlib1g', 'version' => '1:1.3.dfsg-3.1ubuntu2.1', 'arch' => 'amd64', 'from' => [], 'sourcePackage' => 'zlib', 'newer' => [['from' => 2, 'version' => '1:1.3.dfsg-3.1ubuntu2.3']]],
+            ['name' => 'zlib1g-dev', 'version' => null, 'arch' => 'amd64', 'from' => [], 'sourcePackage' => 'zlib', 'newer' => [['from' => 1, 'version' => '1:1.3.dfsg-3.1ubuntu2.3']], 'held' => true],
+        ])
+        // The client's own package and its two sources: counted.
+        ->and($list['unlisted'])->toBe(1)
+        ->and($list['unknownSources'])->toBe(2);
 });
 
 it('sends these fields about an Ubuntu server’s patching, and nothing else', function () {
