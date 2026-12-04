@@ -89,7 +89,7 @@ One rule decides what leaves the server: **a name is sent only when it's already
   - Ubuntu's archive, on Canonical's own hosts (a cloud's regional copy included) and the mirrors DigitalOcean, Linode and kernel.org run;
   - Ubuntu Pro;
   - PostgreSQL's (`apt.postgresql.org`), Redis's (`packages.redis.io`), nginx's (`nginx.org`), MySQL's, MariaDB's, Docker's and NodeSource's own;
-  - Ondřej Surý's PHP PPA, and no other PPA, because a PPA's name can be a client's.
+  - Ondřej Surý's PHP packages, at his own address (`packages.sury.org/php`) and in the PPA they moved from. No other PPA, because a PPA's name can be a client's.
 
   Each was checked against the source itself before it was added.
 

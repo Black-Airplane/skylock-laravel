@@ -238,9 +238,9 @@ it('lists every installed package as apt has it: where its version is, and what�
     expect(count($apt))->toBeGreaterThan(200)
         ->and(array_slice(differencesFromApt($list, $apt), 0, 10))->toBe([])
         // Ubuntu's archive on whichever mirror the machine uses, and the three sources CI added.
-        ->and(array_values(array_unique(array_column($list['sources'], 'id'))))->toContain('ubuntu', 'pgdg', 'redis', 'ondrej-php')
-        // The PHP-FPM CI installed from Ondřej Surý's PPA is named, with its version, as that source's.
-        ->and($rows->contains(fn (array $package): bool => preg_match('/^php\d\.\d-fpm$/', $package['name']) === 1 && $package['version'] !== null && collect($package['from'])->contains(fn (int $source): bool => $list['sources'][$source]['id'] === 'ondrej-php')))->toBeTrue()
+        ->and(array_values(array_unique(array_column($list['sources'], 'id'))))->toContain('ubuntu', 'pgdg', 'redis', 'sury-php')
+        // The PHP-FPM CI installed from Ondřej Surý's own source is named, with its version, as that source's.
+        ->and($rows->contains(fn (array $package): bool => preg_match('/^php\d\.\d-fpm$/', $package['name']) === 1 && $package['version'] !== null && collect($package['from'])->contains(fn (int $source): bool => $list['sources'][$source]['id'] === 'sury-php')))->toBeTrue()
         // The programs CI installed from Ubuntu's archive, with a newer build waiting in a source nothing installs from.
         ->and($rows->contains(fn (array $package): bool => collect($package['newer'] ?? [])->contains(fn (array $newer): bool => in_array($list['sources'][$newer['from']]['id'], ['pgdg', 'redis'], true))))->toBeTrue()
         ->and(strlen((string) json_encode($list)))->toBeLessThan(500_000);

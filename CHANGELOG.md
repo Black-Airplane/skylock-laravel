@@ -13,6 +13,7 @@ The reporter says what the server itself is doing, not only what the app uses, a
 - **An Ubuntu server's packages, and where each comes from,** so SkyLock can see an update waiting in a source nothing installs from automatically: PostgreSQL's own, Redis's, nginx's, a PPA.
   - A name is sent only when it's already public. A package is named only when a source in the reporter's fixed table carries it, and a source is in the table only when its host, its path and its own `Origin` all match. Everything else is counted and never named, and a source that isn't public is never opened.
   - A private rebuild of a public package is named, and its version is withheld.
+  - Ondřej Surý's PHP packages are known at `packages.sury.org/php` as well as in his PPA, which says it's frozen and that they've moved there. The first beta knew only the PPA, so on the first real server PHP's packages were counted and not named.
   - Sent only when it changes: the minute report carries its hash, and SkyLock says whether it has it. Read again only when dpkg's list or apt's lists change, after everything else has been sent. About a third of a second and 19 MB for Ubuntu 24.04's 150 MB of lists.
   - `skylock:test` shows how much of it there is, and `skylock:test --packages` every row.
 - **How many dev-only Composer packages are installed,** and which of them are tools on a fixed list (Debugbar, Ignition, Telescope and seven more).
@@ -20,7 +21,7 @@ The reporter says what the server itself is doing, not only what the app uses, a
 - **What's at the top of `public/`** that the app didn't put there: an environment file, a `.git` folder, PHP files besides `index.php`, database dumps and archives, and four known tools. Counts and kinds, never a file's name.
 - Still plain files only, and still no command run. The server facts are for Debian and Ubuntu servers (the package list for Ubuntu only) and are left out in a container. The rest works wherever the app runs.
 - The time the minute report has for sending now starts after it has read the server, which takes a moment after a deploy or an upgrade.
-- CI holds each server fact against the server's own tools on Ubuntu 22.04 and 24.04 (`ss`, systemd and `ps`, `apt-mark`, `ufw`, `dpkg`, and apt's own account of every installed package), and asks the real Telescope, Horizon and Pulse on Laravel 11, 12 and 13. It runs PHP-FPM both ways: Ubuntu's own, and Ondřej Surý's from his PPA, as a Forge server has it.
+- CI holds each server fact against the server's own tools on Ubuntu 22.04 and 24.04 (`ss`, systemd and `ps`, `apt-mark`, `ufw`, `dpkg`, and apt's own account of every installed package), and asks the real Telescope, Horizon and Pulse on Laravel 11, 12 and 13. It runs PHP-FPM both ways: Ubuntu's own, and Ondřej Surý's from his own source, as a Forge server has it.
 - Needs a SkyLock from December 4, 2026 to be shown. An older one takes the report and ignores what's new, and isn't sent the package list.
 
 ## 0.6.3
