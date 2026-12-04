@@ -130,7 +130,7 @@ jobs:
           # Any release of each, so Composer picks the newest one this Laravel can run.
           composer require --dev "laravel/telescope:^5.0" "laravel/horizon:^5.0" "laravel/pulse:^1.0" --no-update --no-interaction
           composer update --prefer-dist --no-interaction --no-progress
-          composer show laravel/framework laravel/telescope laravel/horizon laravel/pulse | grep -E '^(name|versions)'
+          composer show 'laravel/*'
 
       - name: Test
         run: vendor/bin/pest tests/RealDashboardsTest.php
