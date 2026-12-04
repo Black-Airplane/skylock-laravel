@@ -194,6 +194,14 @@ composer lint      # Pint
 composer analyse   # PHPStan (Larastan), level 8
 ```
 
+CI holds what the reporter reads of a server against the server's own tools, on a test machine (`tests/RealServerTest.php`). For a real server, where those tests can't run, `tests/RealServer/server-says.sh` prints what its own tools say, to hold against what SkyLock shows for it. It changes nothing and needs no sudo:
+
+```bash
+ssh forge@<server> 'bash -s' < tests/RealServer/server-says.sh
+```
+
+Unlike the reporter it prints names (every package source's address, and the programs installed by hand), so read it before you share it.
+
 ## Security
 
 Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
