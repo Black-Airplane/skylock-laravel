@@ -12,7 +12,10 @@ use Throwable;
  * web requests, which nginx is installed and whether it's the one running,
  * Laravel, the database and Redis versions and where
  * each lives, the deployed commit, the hosting, and whether an error monitor
- * is configured.
+ * is configured. From 0.7, on a server: the ports it listens on, which of a
+ * fixed list of programs are running and since when, whether ufw is on and
+ * how many programs were installed by hand. And everywhere, what a deploy
+ * left in the app that production doesn't need (see AppFacts).
  *
  * It only reads plain files (through ServerFiles, the one class that reads
  * the server's) and asks PHP and the app's own connections; it never runs a
@@ -68,6 +71,17 @@ final class Stack
 
     /** apt's copy of what each of the server's sources offers, saved by every `apt update`. */
     private const APT_LISTS = '/var/lib/apt/lists';
+
+    /** Where apt notes when its lists were refreshed and when automatic updates ran. */
+    private const APT_STAMPS = '/var/lib/apt/periodic';
+
+    /** ufw's own note of whether it's switched on. */
+    private const UFW = '/etc/ufw/ufw.conf';
+
+    /** Where a program installed by hand goes, and dpkg's lists of the files each package owns. */
+    private const BY_HAND = ['/usr/local/bin', '/usr/local/sbin'];
+
+    private const OWNED_FILES = '/var/lib/dpkg/info/*.list';
 
     /** Where nginx writes its process id when it starts, and its program: every packager's nginx uses these. */
     private const NGINX_PID = '/run/nginx.pid';
@@ -127,6 +141,15 @@ final class Stack
             'hosting' => self::attempt(self::hosting(...)),
             'serverKey' => is_array($os) && $os['container'] === false ? self::serverKey() : null,
             'errorMonitoring' => self::attempt(self::errorMonitoring(...)),
+            // From 0.7. What the server itself is doing, whichever app asks.
+            'server' => $server ? [
+                'listening' => self::attempt(Listening::ports(...)),
+                'ufw' => self::attempt(self::ufw(...)),
+                'processes' => self::attempt(Processes::running(...)),
+                'handInstalledPrograms' => self::attempt(self::handInstalled(...)),
+            ] : null,
+            // And what a deploy left in this app that production doesn't need.
+            'app' => self::attempt(AppFacts::collect(...)),
         ];
     }
 
@@ -150,8 +173,9 @@ final class Stack
             $mtime(base_path('vendor/composer/installed.php')),
             $mtime(app()->getCachedConfigPath()),
             self::packagesChangedAt(),
-            // And when nginx starts: a restart after an upgrade is what puts the fix to work.
+            // And when nginx or another program on the list starts: a restart after an upgrade is what puts the fix to work.
             ServerFiles::changedAt(self::NGINX_PID),
+            self::attempt(Processes::starts(...)),
         ]));
     }
 
@@ -186,7 +210,14 @@ final class Stack
      * updates install themselves, and whether Ubuntu Pro's extended support
      * is on. Other systems: null.
      *
-     * @return array{securityUpdates: int|null, restartPending: bool|null, restartPendingSince: string|null, restartForKernel: bool|null, kernel: array{version: string, flavour: string}|null, autoUpdates: bool, extendedSupport: bool}|null
+     * From 0.7, whether automatic updates did run, which being switched on
+     * doesn't say: the days apt last refreshed its lists, an automatic
+     * update last ran to its end, and the daily job last finished without
+     * an error, from the stamp files apt keeps for itself. And how many
+     * installed packages are held back from updates. Days, not times: a
+     * time would change what's sent several times a day.
+     *
+     * @return array{securityUpdates: int|null, restartPending: bool|null, restartPendingSince: string|null, restartForKernel: bool|null, kernel: array{version: string, flavour: string}|null, autoUpdates: bool, extendedSupport: bool, listsRefreshedOn: string|null, autoUpdatesRanOn: string|null, autoUpdatesSucceededOn: string|null, held: int|null}|null
      */
     private static function patching(?string $id): ?array
     {
@@ -211,7 +242,89 @@ final class Stack
             'kernel' => $id === 'ubuntu' ? self::kernel() : null,
             'autoUpdates' => preg_match('/APT::Periodic::Unattended-Upgrade\s+"1"/', (string) ServerFiles::read('/etc/apt/apt.conf.d/20auto-upgrades')) === 1,
             'extendedSupport' => ServerFiles::exists('/etc/apt/sources.list.d/ubuntu-esm-infra.sources') || ServerFiles::exists('/etc/apt/sources.list.d/ubuntu-esm-infra.list'),
+            // apt touches this after every `apt update` that worked.
+            'listsRefreshedOn' => self::day(self::APT_STAMPS.'/update-success-stamp'),
+            // unattended-upgrade writes this when a run reaches its end, whatever it found to do.
+            'autoUpdatesRanOn' => self::day(self::APT_STAMPS.'/unattended-upgrades-stamp'),
+            // And the daily job touches this only when that run reported no error.
+            'autoUpdatesSucceededOn' => self::day(self::APT_STAMPS.'/upgrade-stamp'),
+            'held' => self::attempt(self::held(...)),
         ];
+    }
+
+    /**
+     * The day (UTC) a file on the server was last written.
+     */
+    private static function day(string $file): ?string
+    {
+        $changed = ServerFiles::changedAt($file);
+
+        return $changed === null ? null : gmdate('Y-m-d', $changed);
+    }
+
+    /**
+     * How many installed packages are held back from updates (`apt-mark
+     * hold`), from dpkg's own list. Only the count leaves the server. Null
+     * when the list can't be read whole.
+     */
+    private static function held(): ?int
+    {
+        $held = 0;
+        $whole = ServerFiles::eachEntry(ServerFiles::path(self::PACKAGES), function (array $entry) use (&$held): void {
+            // Held and removed with its config left behind isn't installed, so there's nothing to hold back.
+            if (($entry['Status'] ?? '') === 'hold ok installed') {
+                $held++;
+            }
+        });
+
+        return $whole ? $held : null;
+    }
+
+    /**
+     * Whether ufw, the firewall Ubuntu ships, is switched on, from its own
+     * config. Not installed is off. It says nothing about a firewall in
+     * front of the server, or rules written straight to the kernel.
+     */
+    private static function ufw(): ?bool
+    {
+        if (! ServerFiles::exists(self::UFW)) {
+            return false;
+        }
+
+        return match (strtolower(self::keyValues((string) ServerFiles::read(self::UFW))['ENABLED'] ?? '')) {
+            'yes' => true,
+            'no' => false,
+            default => null,
+        };
+    }
+
+    /**
+     * How many programs someone put on the server by hand: what's in
+     * /usr/local/bin and /usr/local/sbin that no package owns, by dpkg's
+     * lists of each package's files. Nothing installed that way is in the
+     * package manager's list, so nothing tells anyone when it needs an
+     * update. Only the count leaves the server, never a name.
+     */
+    private static function handInstalled(): int
+    {
+        $programs = [];
+        foreach (self::BY_HAND as $folder) {
+            foreach (ServerFiles::matching($folder.'/*') ?? [] as $path) {
+                $programs[substr($path, strlen(ServerFiles::$root))] = true;
+            }
+        }
+
+        foreach ($programs === [] ? [] : ServerFiles::matching(self::OWNED_FILES) ?? [] as $list) {
+            $owned = ServerFiles::readPath($list, self::PACKAGES_BYTES);
+            // Packages aren't meant to put anything there, so nearly every list is passed over.
+            if ($owned !== null && str_contains($owned, '/usr/local/')) {
+                foreach (explode("\n", $owned) as $path) {
+                    unset($programs[$path]);
+                }
+            }
+        }
+
+        return count($programs);
     }
 
     /**

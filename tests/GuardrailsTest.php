@@ -124,3 +124,17 @@ it('never takes an exception’s text or trace, except to tell a missing table a
     expect(filesCalling(['getMessage', 'getTrace', 'getTraceAsString', 'getPrevious', '__toString', 'getFile', 'getLine', 'getSql', 'getRawSql', 'getBindings'], methods: true))
         ->toBe(['HealthChecks.php' => ['getmessage']]);
 });
+
+it('reads what the kernel says of a process and nothing a process holds: no command line, environment or open file', function () {
+    foreach (sourceTokens() as $path => $tokens) {
+        foreach ($tokens as $token) {
+            expect($token->is([T_CONSTANT_ENCAPSED_STRING, T_ENCAPSED_AND_WHITESPACE]) && preg_match('#cmdline|environ|/(maps|smaps|exe|cwd|fd|mem|root|io)\b#', $token->text) === 1)->toBeFalse("{$path} line {$token->line}: {$token->text}");
+        }
+    }
+});
+
+it('builds a request in one place, to ask a dashboard’s own check as a visitor, and signs nobody in', function () {
+    expect(filesNaming('Http\\Request'))->toBe(['Dashboards.php'])
+        ->and(array_keys(filesCalling(['check', 'allows', 'forUser'], methods: true)))->toBe(['Dashboards.php'])
+        ->and(filesCalling(['actingAs', 'login', 'loginUsingId', 'onceUsingId', 'setUser', 'authenticate'], methods: true))->toBe([]);
+});

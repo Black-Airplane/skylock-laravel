@@ -103,6 +103,69 @@ function ubuntuServer(): void
     serverFile('/usr/sbin/nginx', 'the program');
     serverFile('/run/nginx.pid', "2197\n");
     touch(test()->root.'/run/nginx.pid', time() + 5);
+    // From 0.7: what it listens on, what runs, whether automatic updates ran, and what was installed by hand.
+    tcpSockets([['0.0.0.0', 22], ['0.0.0.0', 443], ['127.0.0.1', 3306], ['::', 443], ['10.124.0.7', 6379], ['10.124.0.7', 3306, '01']]);
+    serverProcess(1, 'systemd', 0, 1);
+    serverProcess(2197, 'nginx');
+    serverProcess(2198, 'nginx', 2197);
+    serverProcess(3001, 'sentinel-daemon');
+    serverFile('/etc/ufw/ufw.conf', "# /etc/ufw/ufw.conf\nENABLED=yes\nLOGLEVEL=low\n");
+    foreach (['update-success-stamp' => '2026-12-04 06:12:00', 'unattended-upgrades-stamp' => '2026-12-04 06:40:00', 'upgrade-stamp' => '2026-12-03 06:41:00'] as $stamp => $at) {
+        serverFile("/var/lib/apt/periodic/{$stamp}");
+        touch(test()->root."/var/lib/apt/periodic/{$stamp}", (int) strtotime("{$at} UTC"));
+    }
+    serverFile('/usr/local/bin/sentinel-tool', 'a program someone downloaded');
+    serverFile('/usr/local/bin/composer', 'another');
+    serverFile('/var/lib/dpkg/info/sentinel-client-billing-agent.list', "/.\n/opt\n/opt/sentinel-agent\n/usr/share/doc/sentinel-client-billing-agent\n");
+}
+
+/**
+ * The kernel's table of TCP sockets, as /proc/net/tcp and tcp6 print it:
+ * each address as hex in the machine's own byte order. A socket is
+ * [address, port], listening unless a third value gives another state
+ * ('01' is a connection).
+ *
+ * @param  list<array{0: string, 1: int, 2?: string}>  $sockets
+ */
+function tcpSockets(array $sockets): void
+{
+    $tables = ['tcp' => [], 'tcp6' => []];
+    foreach ($sockets as $socket) {
+        $bytes = (string) inet_pton($socket[0]);
+        $words = pack('S', 1) === "\x01\x00" ? array_map(strrev(...), str_split($bytes, 4)) : str_split($bytes, 4);
+        $table = strlen($bytes) === 4 ? 'tcp' : 'tcp6';
+        $tables[$table][] = sprintf('%4d: %s:%04X %s:0000 %s 00000000:00000000 00:00000000 00000000   101        0 9651437 1 0000000000000000 100 0 0 10 0', count($tables[$table]), strtoupper(bin2hex(implode('', $words))), $socket[1], str_repeat('0', strlen($bytes) * 2), $socket[2] ?? '0A');
+    }
+
+    foreach ($tables as $table => $lines) {
+        serverFile("/proc/net/{$table}", implode("\n", ['  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode', ...$lines])."\n");
+    }
+}
+
+/** When the pretend server booted. */
+const BOOTED = 1795000000;
+
+/**
+ * A process on the pretend server, as the kernel describes it, started so
+ * many seconds after boot. Its command line and environment are there too,
+ * and must never be read.
+ */
+function serverProcess(int $id, string $name, int $parent = 1, int $secondsAfterBoot = 60, string $cgroup = "0::/system.slice/some.service\n"): void
+{
+    serverFile('/proc/stat', "cpu  4705 356 584 3699176 23060 0 21 0 0 0\nintr 114930548 113199788 3 0 5 263\nctxt 1990473\nbtime ".BOOTED."\nprocesses 2915\n");
+    serverFile("/proc/{$id}/stat", "{$id} ({$name}) S {$parent} {$id} {$id} 0 -1 4194368 528 0 0 0 0 1 0 0 20 0 1 0 ".($secondsAfterBoot * 100)." 303632384 1316 18446744073709551615 1 1 0 0 0 0 0 1073745920 402746903 0 0 0 17 1 0 0 0 0 0\n");
+    serverFile("/proc/{$id}/cgroup", $cgroup);
+    serverFile("/proc/{$id}/cmdline", "/usr/sbin/sentinel-command\0--password=sentinel-argument\0");
+    serverFile("/proc/{$id}/environ", "APP_KEY=sentinel-variable\0");
+}
+
+/**
+ * The file a program wrote its process id to when it started.
+ */
+function processIdFile(string $path, int $id, ?int $writtenAt = null): void
+{
+    serverFile($path, "{$id}\n");
+    touch(test()->root.$path, $writtenAt ?? BOOTED + 60);
 }
 
 /**

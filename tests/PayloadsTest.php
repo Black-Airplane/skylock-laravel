@@ -35,6 +35,16 @@ const SENT = [
         'database', 'database.product', 'database.version', 'database.build', 'database.provider',
         'cache', 'cache.product', 'cache.version', 'cache.provider',
         'deployedCommit', 'hosting', 'serverKey', 'errorMonitoring', 'collectedAt',
+        // From 0.7: whether automatic updates ran, and how many packages are held.
+        'patching.listsRefreshedOn', 'patching.autoUpdatesRanOn', 'patching.autoUpdatesSucceededOn', 'patching.held',
+        // What the server listens on and runs: port numbers, one of four words, names from a fixed list, times and counts.
+        'server', 'server.listening', 'server.listening.*.port', 'server.listening.*.scope', 'server.ufw',
+        'server.processes', 'server.processes.*.name', 'server.processes.*.variant', 'server.processes.*.startedAt', 'server.processes.*.programChangedAt',
+        'server.handInstalledPrograms',
+        // What a deploy left in the app: counts, yes or no, and names from fixed lists.
+        'app', 'app.devPackages', 'app.devTools', 'app.devTools.*',
+        'app.dashboards', 'app.dashboards.*.name', 'app.dashboards.*.enabled', 'app.dashboards.*.open', 'app.dashboards.*.defaultPath',
+        'app.public', 'app.public.envFile', 'app.public.gitFolder', 'app.public.phpFiles', 'app.public.known', 'app.public.known.*', 'app.public.dumps',
     ],
     'PUT schedule' => ['tasks.*.key', 'tasks.*.label', 'tasks.*.expression', 'tasks.*.timezone'],
     'POST task-events' => ['key', 'event', 'reason', 'durationMs'],
@@ -121,7 +131,7 @@ it('sends these fields to these five places, and nothing else', function () {
     // The top of each payload is exactly this, whatever the server it ran on.
     $first = fn (string $place): array => $sent->first(fn (Request $request): bool => $to($request) === $place)->data();
     expect(array_keys($first('POST health')))->toBe(['phpVersion', 'laravelVersion', 'packageVersion', 'debug', 'production', 'errorMonitoring', 'checks', 'stackHash', 'stackCollectedAt'])
-        ->and(array_keys($first('PUT stack')))->toBe(['schema', 'os', 'patching', 'php', 'installed', 'laravel', 'database', 'cache', 'deployedCommit', 'hosting', 'serverKey', 'errorMonitoring', 'collectedAt'])
+        ->and(array_keys($first('PUT stack')))->toBe(['schema', 'os', 'patching', 'php', 'installed', 'laravel', 'database', 'cache', 'deployedCommit', 'hosting', 'serverKey', 'errorMonitoring', 'server', 'app', 'collectedAt'])
         ->and(array_keys($first('PUT schedule')))->toBe(['tasks'])
         ->and(collect($first('PUT schedule')['tasks'])->pluck('label')->all())->toBe(['backup:run', 'sync.sh'])
         ->and($sent->filter(fn (Request $request): bool => $to($request) === 'POST task-events')->map(fn (Request $request): array => array_keys($request->data()))->values()->all())->toBe([
@@ -145,7 +155,7 @@ it('sends these fields about an Ubuntu server’s patching, and nothing else', f
     ubuntuServer();
 
     expect(array_diff(fieldsIn(['patching' => ubuntuPatching()]), SENT['PUT stack']))->toBe([])
-        ->and(array_keys((array) ubuntuPatching()))->toBe(['securityUpdates', 'restartPending', 'restartPendingSince', 'restartForKernel', 'kernel', 'autoUpdates', 'extendedSupport']);
+        ->and(array_keys((array) ubuntuPatching()))->toBe(['securityUpdates', 'restartPending', 'restartPendingSince', 'restartForKernel', 'kernel', 'autoUpdates', 'extendedSupport', 'listsRefreshedOn', 'autoUpdatesRanOn', 'autoUpdatesSucceededOn', 'held']);
 });
 
 it('sends the web PHP only as a version and a SAPI name, whatever the cache holds', function (mixed $kept, ?array $read) {

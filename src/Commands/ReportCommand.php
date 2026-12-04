@@ -63,10 +63,11 @@ class ReportCommand extends Command
         if ($this->option('spread')) {
             $this->waitForOwnSecond();
         }
+        // Reading the server after a deploy or an upgrade takes a moment: the time for sending starts after it.
+        $read = self::stack();
         $until = Date::now()->addSeconds(self::SEND_FOR_SECONDS);
         $doneBy = Date::now()->addSeconds(self::DONE_WITHIN_SECONDS);
 
-        $read = self::stack();
         $response = $client->send('POST', 'health', [
             ...self::payload($checks->run()),
             'stackHash' => self::hash($read['stack']),

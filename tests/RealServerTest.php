@@ -1,6 +1,8 @@
 <?php
 
 use BlackAirplane\SkyLockReporter\DebianVersion;
+use BlackAirplane\SkyLockReporter\Listening;
+use BlackAirplane\SkyLockReporter\Processes;
 use BlackAirplane\SkyLockReporter\ServerFiles;
 use BlackAirplane\SkyLockReporter\Stack;
 
@@ -86,4 +88,239 @@ it('reads every list in seconds, a few megabytes at a time', function () {
 
     expect($seconds)->toBeLessThan(5)
         ->and($megabytes)->toBeLessThan(48);
+});
+
+/*
+ * From 0.7, what the reporter reads about the server itself, each fact
+ * held against the tool an administrator would ask: ss for what listens,
+ * systemd and ps for what runs and since when, apt-mark for what's held,
+ * ufw for ufw, dpkg for what a package owns. CI starts the programs on the
+ * reporter's list first, and the tests run as a user who isn't root, as
+ * the reporter does.
+ */
+
+/**
+ * What a command prints. The reporter never runs one; the tests do, to ask
+ * the server's own tools the same question.
+ */
+function serverSays(string $command): string
+{
+    exec($command.' 2>&1', $output, $code);
+    expect($code)->toBe(0, $command."\n".implode("\n", $output));
+
+    return trim(implode("\n", $output));
+}
+
+/**
+ * @return list<array{port: int, scope: string}>
+ */
+function ssSays(): array
+{
+    [$from, $to] = array_map(intval(...), (array) preg_split('/\s+/', trim((string) file_get_contents('/proc/sys/net/ipv4/ip_local_port_range'))));
+    $ports = [];
+    foreach (explode("\n", serverSays('ss -Htln')) as $line) {
+        // "LISTEN 0 511 0.0.0.0:80 0.0.0.0:*": the fourth column is where it listens.
+        if (preg_match('/^(.*):(\d+)$/', preg_split('/\s+/', trim($line))[3] ?? '', $local) !== 1) {
+            continue;
+        }
+
+        // "127.0.0.53%lo", "[::1]", "[fe80::1%eth0]", "*" for every address of both kinds.
+        $address = (string) preg_replace('/%.*$/', '', trim($local[1], '[]'));
+        $address = str_starts_with(strtolower($address), '::ffff:') && str_contains($address, '.') ? substr($address, 7) : $address;
+        $scope = match (true) {
+            in_array($address, ['*', '0.0.0.0', '::'], true) => 'any',
+            str_starts_with($address, '127.') || $address === '::1' => 'loopback',
+            filter_var($address, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false => 'private',
+            default => 'public',
+        };
+        $port = (int) $local[2];
+        if (! ($scope === 'loopback' && $port >= $from && $port <= $to)) {
+            $ports[sprintf('%05d|%s', $port, $scope)] = ['port' => $port, 'scope' => $scope];
+        }
+    }
+    ksort($ports);
+
+    return array_values($ports);
+}
+
+/**
+ * When systemd's main process for a unit started, by ps, and its id.
+ *
+ * @return array{id: int, started: int}
+ */
+function systemdSays(string $unit): array
+{
+    $id = (int) serverSays('systemctl show -p MainPID --value '.escapeshellarg($unit));
+    expect($id)->toBeGreaterThan(0, "{$unit} isn't running");
+
+    return ['id' => $id, 'started' => (int) serverSays('date -d "$(ps -o lstart= -p '.$id.')" +%s')];
+}
+
+/**
+ * The units of the programs on the reporter's list that are running here,
+ * by how the reporter names each: "nginx|", "php-fpm|8.3", "postgres|16".
+ *
+ * @return array<string, string>
+ */
+function listedUnits(): array
+{
+    $units = ['nginx|' => 'nginx', 'mysqld|' => 'mysql', 'redis-server|' => 'redis-server', 'memcached|' => 'memcached', 'sshd|' => 'ssh'];
+    foreach (glob('/run/php/php*-fpm.pid') ?: [] as $file) {
+        $version = substr(basename($file, '-fpm.pid'), 3);
+        $units["php-fpm|{$version}"] = "php{$version}-fpm";
+    }
+    foreach (glob('/run/postgresql/*-main.pid') ?: [] as $file) {
+        $version = basename($file, '-main.pid');
+        $units["postgres|{$version}"] = "postgresql@{$version}-main";
+    }
+
+    return $units;
+}
+
+/**
+ * @return array<string, array{name: string, variant: string|null, startedAt: string, programChangedAt: string|null}>
+ */
+function reporterSeesRunning(): array
+{
+    ServerFiles::$root = '';
+    $running = [];
+    foreach ((array) Processes::running() as $process) {
+        $running[$process['name'].'|'.$process['variant']] = $process;
+    }
+
+    return $running;
+}
+
+function realPatching(): array
+{
+    ServerFiles::$root = '';
+
+    return (array) ubuntuPatching();
+}
+
+it('lists the ports ss says this server listens on, bound the same way', function () {
+    ServerFiles::$root = '';
+
+    // What listens can change between the two looks: ask again before calling it a difference.
+    for ($try = 0; $try < 3 && Listening::ports() !== ssSays(); $try++) {
+        usleep(500_000);
+    }
+    $ports = Listening::ports();
+    fwrite(STDERR, "\nListening: ".json_encode($ports)."\n");
+
+    expect($ports)->toBe(ssSays())
+        ->and($ports)->toContain(['port' => 80, 'scope' => 'any'], ['port' => 22, 'scope' => 'any'])
+        ->and(count((array) $ports))->toBeGreaterThan(4);
+});
+
+it('says since when each program on its list has run, as systemd and ps do', function () {
+    $units = listedUnits();
+    $running = reporterSeesRunning();
+    fwrite(STDERR, "\nRunning: ".json_encode(array_values($running))."\n");
+
+    // CI starts all of these; each is found, once, and nothing else is named.
+    expect(array_keys($units))->toContain('nginx|', 'mysqld|', 'redis-server|', 'memcached|', 'sshd|')
+        ->and(count(preg_grep('/^php-fpm\|/', array_keys($units)) ?: []))->toBeGreaterThan(0)
+        ->and(count(preg_grep('/^postgres\|/', array_keys($units)) ?: []))->toBeGreaterThan(0)
+        ->and(array_keys($running))->toEqualCanonicalizing(array_keys($units));
+
+    foreach ($units as $key => $unit) {
+        expect(abs(strtotime($running[$key]['startedAt']) - systemdSays($unit)['started']))->toBeLessThanOrEqual(2, $unit);
+    }
+});
+
+it('says when each running program was put on the server, as stat does', function () {
+    $programs = ['nginx|' => '/usr/sbin/nginx', 'mysqld|' => '/usr/sbin/mysqld', 'redis-server|' => '/usr/bin/redis-server', 'memcached|' => '/usr/bin/memcached', 'sshd|' => '/usr/sbin/sshd'];
+    foreach (reporterSeesRunning() as $key => $process) {
+        $program = $programs[$key] ?? ($process['name'] === 'php-fpm' ? "/usr/sbin/php-fpm{$process['variant']}" : "/usr/lib/postgresql/{$process['variant']}/bin/postgres");
+
+        expect($process['programChangedAt'])->toBe(gmdate('Y-m-d\TH:i:s\Z', (int) serverSays('stat -L -c %Z '.escapeshellarg($program))), $key);
+    }
+});
+
+it('counts a program from its reload when it loads its program again in the same process', function (string $pattern) {
+    $unit = (string) current(preg_grep($pattern, listedUnits()) ?: []);
+    $key = (string) array_search($unit, listedUnits(), true);
+    $before = systemdSays($unit);
+    sleep(2);
+    $reloaded = time();
+
+    serverSays('sudo systemctl reload '.escapeshellarg($unit));
+    sleep(2);
+
+    // The same process, started when it was, and running the program as it is now.
+    expect(systemdSays($unit))->toBe($before)
+        ->and(strtotime(reporterSeesRunning()[$key]['startedAt']))->toBeGreaterThanOrEqual($reloaded)->toBeLessThanOrEqual(time());
+})->with(['PHP-FPM' => '/^php.*-fpm$/', 'sshd' => '/^ssh$/']);
+
+it('counts the packages apt-mark says are held', function () {
+    $held = fn (): int => count(array_filter(explode("\n", serverSays('apt-mark showhold'))));
+
+    expect(realPatching()['held'])->toBe($held());
+
+    serverSays('sudo apt-mark hold tzdata');
+    try {
+        expect(realPatching()['held'])->toBe($held())->toBeGreaterThan(0);
+    } finally {
+        serverSays('sudo apt-mark unhold tzdata');
+    }
+});
+
+it('says the days apt refreshed its lists and automatic updates ran, as the stamps’ own dates do', function () {
+    $patching = realPatching();
+    fwrite(STDERR, "\nPatching: ".json_encode(array_diff_key($patching, ['kernel' => 0]))."\n");
+
+    foreach (['listsRefreshedOn' => 'update-success-stamp', 'autoUpdatesRanOn' => 'unattended-upgrades-stamp', 'autoUpdatesSucceededOn' => 'upgrade-stamp'] as $fact => $stamp) {
+        $file = "/var/lib/apt/periodic/{$stamp}";
+
+        expect($patching[$fact])->toBe(is_file($file) ? serverSays('date -u -r '.escapeshellarg($file).' +%F') : null, $fact);
+    }
+
+    // CI refreshed the lists and ran unattended-upgrade (a dry run) a moment ago.
+    expect($patching['listsRefreshedOn'])->toBeIn([gmdate('Y-m-d'), gmdate('Y-m-d', time() - 3600)])
+        ->and($patching['autoUpdatesRanOn'])->toBeIn([gmdate('Y-m-d'), gmdate('Y-m-d', time() - 3600)]);
+});
+
+it('says whether ufw is on, as ufw does', function () {
+    ServerFiles::$root = '';
+    $reporter = fn (): ?bool => Closure::bind(fn (): ?bool => Stack::ufw(), null, Stack::class)();
+    $ufw = fn (): bool => str_contains(serverSays('sudo ufw status'), 'Status: active');
+    $was = $ufw();
+
+    expect($reporter())->toBe($was);
+
+    try {
+        serverSays('sudo ufw --force enable');
+        expect($ufw())->toBeTrue()->and($reporter())->toBeTrue();
+
+        serverSays('sudo ufw disable');
+        expect($ufw())->toBeFalse()->and($reporter())->toBeFalse();
+    } finally {
+        serverSays($was ? 'sudo ufw --force enable' : 'sudo ufw disable');
+    }
+});
+
+it('counts the programs in /usr/local that dpkg says no package owns', function () {
+    ServerFiles::$root = '';
+    $dpkg = (int) serverSays('n=0; for f in /usr/local/bin/* /usr/local/sbin/*; do [ -e "$f" ] || [ -L "$f" ] || continue; dpkg -S "$f" >/dev/null 2>&1 || n=$((n+1)); done; echo $n');
+    $counted = Closure::bind(fn (): int => Stack::handInstalled(), null, Stack::class)();
+    fwrite(STDERR, "\nInstalled by hand: {$counted}\n");
+
+    expect($counted)->toBe($dpkg);
+});
+
+it('reads the whole server in a moment, into a report well under SkyLock’s limit', function () {
+    ServerFiles::$root = '';
+    $started = hrtime(true);
+
+    $stack = Stack::collect();
+
+    $seconds = (hrtime(true) - $started) / 1e9;
+    fwrite(STDERR, sprintf("\nRead in %.2f s, %d bytes.\n", $seconds, strlen((string) json_encode($stack))));
+
+    expect($stack['server'])->not->toBeNull()
+        ->and(array_filter((array) $stack['server'], fn (mixed $fact): bool => $fact === null))->toBe([])
+        ->and($stack['app'])->not->toBeNull()
+        ->and(strlen((string) json_encode($stack)))->toBeLessThan(16 * 1024)
+        ->and($seconds)->toBeLessThan(8);
 });

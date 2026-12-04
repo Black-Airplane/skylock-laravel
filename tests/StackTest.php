@@ -29,10 +29,15 @@ it('sends what it runs on as names from fixed lists, versions, counts and boolea
 
     $stack = Stack::collect();
 
-    expect(array_keys($stack))->toBe(['schema', 'os', 'patching', 'php', 'installed', 'laravel', 'database', 'cache', 'deployedCommit', 'hosting', 'serverKey', 'errorMonitoring'])
+    expect(array_keys($stack))->toBe(['schema', 'os', 'patching', 'php', 'installed', 'laravel', 'database', 'cache', 'deployedCommit', 'hosting', 'serverKey', 'errorMonitoring', 'server', 'app'])
         ->and($stack['os'])->toBe(['type' => 'linux', 'id' => 'ubuntu', 'version' => '22.04', 'container' => false])
-        ->and($stack['patching'])->toBe(['securityUpdates' => 4, 'restartPending' => true, 'restartPendingSince' => '2026-10-30T02:05:00Z', 'restartForKernel' => true, 'kernel' => ['version' => '5.15.0-125.135', 'flavour' => 'generic'], 'autoUpdates' => true, 'extendedSupport' => false])
+        ->and($stack['patching'])->toBe(['securityUpdates' => 4, 'restartPending' => true, 'restartPendingSince' => '2026-10-30T02:05:00Z', 'restartForKernel' => true, 'kernel' => ['version' => '5.15.0-125.135', 'flavour' => 'generic'], 'autoUpdates' => true, 'extendedSupport' => false, 'listsRefreshedOn' => '2026-12-04', 'autoUpdatesRanOn' => '2026-12-04', 'autoUpdatesSucceededOn' => '2026-12-03', 'held' => 0])
         ->and($stack['php']['cli'])->toBe(PHP_VERSION)
+        ->and($stack['server']['listening'])->toBe([['port' => 22, 'scope' => 'any'], ['port' => 443, 'scope' => 'any'], ['port' => 3306, 'scope' => 'loopback'], ['port' => 6379, 'scope' => 'private']])
+        ->and($stack['server']['ufw'])->toBeTrue()
+        ->and(array_column($stack['server']['processes'], 'name'))->toBe(['nginx'])
+        ->and($stack['server']['handInstalledPrograms'])->toBe(2)
+        ->and(array_keys($stack['app']))->toBe(['devPackages', 'devTools', 'dashboards', 'public'])
         ->and($stack['installed'])->toBe(['nginx' => ['version' => '1.28.1', 'packager' => 'nginx-org', 'running' => true]])
         ->and($stack['database'])->toMatchArray(['product' => 'sqlite', 'build' => null, 'provider' => 'local'])
         ->and($stack['deployedCommit'])->toBe(str_repeat('ab', 20))
@@ -454,6 +459,17 @@ it('reads what the app runs on again when nginx restarts', function () {
 
     expect(Stack::deployFingerprint())->not->toBe($before);
 });
+
+it('reads what the app runs on again when another program on its list restarts or reloads', function (string $idFile) {
+    processIdFile($idFile, 900, (int) strtotime('2026-11-18 06:25:00 UTC'));
+    $before = Stack::deployFingerprint();
+
+    expect(Stack::deployFingerprint())->toBe($before);
+
+    touch($this->root.$idFile, (int) strtotime('2026-11-19 01:43:00 UTC'));
+
+    expect(Stack::deployFingerprint())->not->toBe($before);
+})->with(['/run/php/php8.4-fpm.pid', '/run/postgresql/17-main.pid', '/run/mysqld/mysqld.pid', '/run/redis/redis-server.pid', '/run/sshd.pid']);
 
 it('reads what the app runs on again when the server’s packages change', function () {
     serverFile('/var/lib/dpkg/status', packageList());
