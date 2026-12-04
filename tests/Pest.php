@@ -79,7 +79,7 @@ function skyLockTakesBatches(): void
 }
 
 /**
- * A file on the pretend server (the test sets `$this->root` and points Stack::$root at it).
+ * A file on the pretend server (the test sets `$this->root` and points ServerFiles::$root at it).
  */
 function serverFile(string $path, string $contents = ''): void
 {

@@ -1,5 +1,6 @@
 <?php
 
+use BlackAirplane\SkyLockReporter\ServerFiles;
 use BlackAirplane\SkyLockReporter\Stack;
 use BlackAirplane\SkyLockReporter\WebRuntime;
 use Illuminate\Http\Client\Request;
@@ -10,12 +11,12 @@ use Illuminate\Support\Facades\Process;
 beforeEach(function () {
     $this->root = sys_get_temp_dir().'/skylock-stack-'.bin2hex(random_bytes(4));
     mkdir($this->root, recursive: true);
-    Stack::$root = $this->root;
+    ServerFiles::$root = $this->root;
     WebRuntime::forget();
 });
 
 afterEach(function () {
-    Stack::$root = '';
+    ServerFiles::$root = '';
     exec('rm -rf '.escapeshellarg($this->root));
 });
 

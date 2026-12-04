@@ -1,6 +1,6 @@
 <?php
 
-use BlackAirplane\SkyLockReporter\Stack;
+use BlackAirplane\SkyLockReporter\ServerFiles;
 use BlackAirplane\SkyLockReporter\TaskEvents;
 use BlackAirplane\SkyLockReporter\WebRuntime;
 use Illuminate\Console\Events\ScheduledTaskFailed;
@@ -63,12 +63,12 @@ function fieldsIn(array $data, string $prefix = ''): array
 beforeEach(function () {
     $this->root = sys_get_temp_dir().'/skylock-payloads-'.bin2hex(random_bytes(4));
     mkdir($this->root, recursive: true);
-    Stack::$root = $this->root;
+    ServerFiles::$root = $this->root;
     WebRuntime::forget();
 });
 
 afterEach(function () {
-    Stack::$root = '';
+    ServerFiles::$root = '';
     exec('rm -rf '.escapeshellarg($this->root));
 });
 

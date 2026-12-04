@@ -1,6 +1,7 @@
 <?php
 
 use BlackAirplane\SkyLockReporter\DebianVersion;
+use BlackAirplane\SkyLockReporter\ServerFiles;
 use BlackAirplane\SkyLockReporter\Stack;
 
 /*
@@ -18,7 +19,7 @@ beforeEach(function () {
 });
 
 afterEach(function () {
-    Stack::$root = '';
+    ServerFiles::$root = '';
 });
 
 /**
@@ -35,7 +36,7 @@ function aptSays(string ...$arguments): array
 
 function reporterCounts(string $root = ''): ?int
 {
-    Stack::$root = $root;
+    ServerFiles::$root = $root;
 
     return Closure::bind(fn (): ?int => Stack::securityUpdates(), null, Stack::class)();
 }
