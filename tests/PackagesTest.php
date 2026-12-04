@@ -22,6 +22,7 @@ beforeEach(function () {
 
 afterEach(function () {
     ServerFiles::$root = '';
+    Packages::$release = null;
     exec('rm -rf '.escapeshellarg($this->root));
 });
 
@@ -353,6 +354,40 @@ it('reads neither the server nor the kept list while SkyLock has it and nothing 
 
     expect($sent('PUT packages'))->toHaveCount(2)
         ->and(sha1($sent('PUT packages')[1]->body()))->toBe($hash);
+});
+
+it('builds the list again when the reporter itself is another release, which may read the same server differently', function () {
+    linuxOnly();
+    reporterConfigured();
+    serverWithPackages();
+    $known = new ArrayObject(['packagesKnown' => false]);
+    $sent = skyLockTakingPackages($known);
+    Packages::$release = 'v0.7.0-beta.1@0cbea30';
+    $this->artisan('skylock:report')->assertSuccessful();
+    $known['packagesKnown'] = true;
+    $first = sha1($sent('PUT packages')[0]->body());
+
+    // Something only reading the server again would see, with every file's time as it was: a newer release that
+    // knows a source the older one didn't changes what's read the same way.
+    $status = $this->root.'/var/lib/dpkg/status';
+    $written = (int) filemtime($status);
+    file_put_contents($status, str_replace('17.7-1.pgdg24.04+1', '17.12-1.pgdg24.04+1', (string) file_get_contents($status)));
+    touch($status, $written);
+    clearstatcache();
+    $this->artisan('skylock:report')->assertSuccessful();
+
+    // The same release keeps what it built.
+    expect($sent('PUT packages'))->toHaveCount(1)
+        ->and($sent('POST health')[1]->data()['packagesHash'])->toBe($first);
+
+    // The app is deployed with the next release: the list is built again that minute. SkyLock has the old one, and gets the new.
+    Packages::$release = 'v0.7.0-beta.2@632730a';
+    $this->artisan('skylock:report')->assertSuccessful();
+
+    expect($sent('POST health')[2]->data()['packagesHash'])->toBe($first)
+        ->and($sent('PUT packages'))->toHaveCount(2)
+        ->and(sha1($sent('PUT packages')[1]->body()))->not->toBe($first)
+        ->and(json_encode($sent('PUT packages')[1]->data()))->toContain('17.12-1.pgdg24.04+1');
 });
 
 it('builds the list again when the server’s packages or apt’s lists change, and sends what changed', function () {

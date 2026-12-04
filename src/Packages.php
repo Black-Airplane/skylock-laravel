@@ -2,6 +2,7 @@
 
 namespace BlackAirplane\SkyLockReporter;
 
+use Composer\InstalledVersions;
 use Throwable;
 
 /**
@@ -40,10 +41,14 @@ final class Packages
     /** SkyLock takes a list up to 512 KB: a server with several thousand packages. A bigger one isn't sent. */
     private const MOST_BYTES = 500_000;
 
+    /** Tests say which release of the reporter this is. */
+    public static ?string $release = null;
+
     /**
      * The list as it is now, with the hash SkyLock knows it by: built again
-     * when the server's packages or apt's lists have changed, and otherwise
-     * what was kept from the last time. Null when there's nothing to say:
+     * when the server's packages or apt's lists have changed, or the
+     * reporter itself is another release, and otherwise what was kept from
+     * the last time. Null when there's nothing to say:
      * not an Ubuntu server, or it couldn't tell.
      *
      * @return array{hash: string, list: array<string, mixed>}|null
@@ -130,8 +135,11 @@ final class Packages
 
     /**
      * Changes when the server's packages do, or when apt refreshes what its
-     * sources offer: a few file times, cheap enough for every minute. Null
-     * where there's no package list to read (not an Ubuntu server).
+     * sources offer: a few file times, cheap enough for every minute. And
+     * when the reporter itself is another release, which may read the same
+     * server differently (a source added to its table): what an older one
+     * built isn't kept. Null where there's no package list to read (not an
+     * Ubuntu server).
      */
     public static function fingerprint(): ?string
     {
@@ -150,7 +158,23 @@ final class Packages
             $lists[basename($file)] = ServerFiles::changedAt($file);
         }
 
-        return sha1((string) json_encode([$installed, $lists]));
+        return sha1((string) json_encode([self::release(), $installed, $lists]));
+    }
+
+    /**
+     * Which release of the reporter this is, by its version and the commit Composer installed.
+     */
+    private static function release(): string
+    {
+        if (self::$release !== null) {
+            return self::$release;
+        }
+
+        try {
+            return InstalledVersions::getPrettyVersion('blackairplane/skylock-laravel').'@'.InstalledVersions::getReference('blackairplane/skylock-laravel');
+        } catch (Throwable) {
+            return 'unknown';
+        }
     }
 
     /**
