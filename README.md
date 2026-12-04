@@ -102,7 +102,7 @@ For each named package: its name, version, architecture, the sources that carry 
 - It's read again only when one of those files changes, after everything else in the minute report has been sent, and kept in a file only the app's user can read (`storage/framework/cache/skylock-reporter.json.packages`).
 - The minute report carries the list's hash, and SkyLock says whether it has it. The list itself is sent only when it doesn't: after an install, an upgrade, or an `apt update` that found something newer for a package the server has. A SkyLock that doesn't ask for it never gets it, and it's never read.
 - Nothing is sent where it can't tell: where apt keeps its lists compressed (as Docker's Ubuntu images do), or a list can't be read whole. Never part of a list.
-- A server whose apt uses a mirror that isn't in the table has its packages counted, not named, until the mirror is added.
+- A server whose apt uses a mirror that isn't in the table has its packages counted, not named, until the mirror is added. So does one that reaches its archive through a list of mirrors in a file (apt's `mirror+file`, as GitHub's CI runners do), since apt then names its lists after the file and not a host.
 - `php artisan skylock:test` shows how much of it there is, and `php artisan skylock:test --packages` shows every row.
 - CI holds the whole list against apt's own account, on Ubuntu 22.04 and 24.04 with PostgreSQL's and Redis's sources added.
 

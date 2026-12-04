@@ -86,6 +86,11 @@ jobs:
       - name: Fresh lists, kept as a server keeps them
         run: |
           sudo rm -f /etc/apt/apt.conf.d/*gzip-indexes*
+          # GitHub's runners reach Ubuntu's archive through a list of mirrors in a file, so apt names its
+          # lists after that file and not after a host. A server's apt names the host, which is how the
+          # reporter knows a source is Ubuntu's: point this one straight at the archive too.
+          sudo sed -i 's#mirror+file:/etc/apt/apt-mirrors.txt#http://azure.archive.ubuntu.com/ubuntu/#' /etc/apt/sources.list $(ls /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list 2>/dev/null)
+          sudo rm -f /var/lib/apt/lists/_etc_apt_apt-mirrors.txt_*
           sudo apt-get update -qq
           sudo apt-get install -y -qq python3-apt
           ls -l /var/lib/apt/lists | grep -- '-security_'

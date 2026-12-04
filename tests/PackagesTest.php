@@ -215,6 +215,8 @@ it('knows a public source by where it is and what its own release file calls it,
     // Not checked against the source itself yet, so not in the table: counted until it is.
     'a mirror nobody could reach to check' => ['mirror.hetzner.com_ubuntu_packages', 'noble', 'main', 'Ubuntu', null],
     'Ondřej’s other PPAs' => ['ppa.launchpadcontent.net_ondrej_nginx_ubuntu', 'noble', 'main', 'LP-PPA-ondrej-nginx', null],
+    // apt names these lists after the file its mirrors are listed in, so nothing says whose they are.
+    'an archive reached through a list of mirrors in a file' => ['_etc_apt_apt-mirrors.txt', 'noble', 'main', 'Ubuntu', null],
     'a PPA that only starts like Ondřej’s' => ['ppa.launchpadcontent.net_ondrej_php-sentinel_ubuntu', 'noble', 'main', 'LP-PPA-ondrej-php', null],
 ]);
 
