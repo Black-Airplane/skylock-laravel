@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.7.0 (unreleased)
+## 0.7.0
 
 The reporter says what the server itself is doing, not only what the app uses, and what a deploy left in the app that production doesn't need. SkyLock shows all of it and judges none of it yet.
 
@@ -8,22 +8,23 @@ The reporter says what the server itself is doing, not only what the app uses, a
 - **The TCP ports the server listens on, and where each is bound:** this server only, a private address, a public one, or every address. Never an address. Listening isn't reachable, which only a look from outside can say.
 - **Whether ufw is switched on.**
 - **Which of nine programs are running, since when, and when each one's program was last replaced:** nginx, PHP-FPM, MySQL, MariaDB, PostgreSQL, Redis, Valkey, memcached and sshd. A restart of any of them is read within a minute, as an nginx restart already was.
-  - "Since when" is the earliest and the latest it can have started running the program it runs now (`startedAt`, `startedAtLatest`), the same time whenever the reporter can tell exactly. The first beta counted PHP-FPM from its process id file, and Ondřej Surý's PHP packages, which a Forge server has, keep none: a deploy's reload didn't show on the first real server. Nothing else on the server says when that PHP-FPM reloaded, so the reporter now says what it can: no later than its oldest worker started.
+  - "Since when" is the earliest and the latest it can have started running the program it runs now (`startedAt`, `startedAtLatest`), the same time whenever the reporter can tell exactly. Ondřej Surý's PHP packages, which a Forge server has, keep no process id file, so nothing on the server says when that PHP-FPM last reloaded. For it the reporter says what it can: no later than its oldest worker started.
 - **How many programs in `/usr/local/bin` and `/usr/local/sbin` no package owns.**
 - **An Ubuntu server's packages, and where each comes from,** so SkyLock can see an update waiting in a source nothing installs from automatically: PostgreSQL's own, Redis's, nginx's, a PPA.
   - A name is sent only when it's already public. A package is named only when a source in the reporter's fixed table carries it, and a source is in the table only when its host, its path and its own `Origin` all match. Everything else is counted and never named, and a source that isn't public is never opened.
   - A private rebuild of a public package is named, and its version is withheld.
-  - Ondřej Surý's PHP packages are known at `packages.sury.org/php` as well as in his PPA, which says it's frozen and that they've moved there, and on the mirror of that PPA at `ppa.setup-php.com`. The first real server had the mirror, which the first three betas didn't know, so its PHP packages were counted and not named.
-  - The two agents DigitalOcean puts on a droplet are known too, each from DigitalOcean's own source. With them, the first real server has no source the reporter doesn't know.
-  - Sent only when it changes: the minute report carries its hash, and SkyLock says whether it has it. Read again only when dpkg's list or apt's lists change, or the reporter itself is another release, after everything else has been sent. (The second beta learned a new source and kept the list the first had built, until apt next refreshed its lists.) About a third of a second and 19 MB for Ubuntu 24.04's 150 MB of lists.
+  - Ondřej Surý's PHP packages are known in three places: at `packages.sury.org/php`, in his PPA (which says it's frozen and that they've moved there), and on the mirror of that PPA at `ppa.setup-php.com`, which the first real server used.
+  - The two agents DigitalOcean puts on a droplet are known too, each from DigitalOcean's own source.
+  - Sent only when it changes: the minute report carries its hash, and SkyLock says whether it has it. Read again only when dpkg's list or apt's lists change, or the reporter itself is another release, after everything else has been sent. About a third of a second and 19 MB for Ubuntu 24.04's 150 MB of lists.
   - `skylock:test` shows how much of it there is, and `skylock:test --packages` every row.
 - **How many dev-only Composer packages are installed,** and which of them are tools on a fixed list (Debugbar, Ignition, Telescope and seven more).
 - **What Telescope, Horizon and Pulse's own permission checks answer a visitor nobody has signed in as,** asked inside the app. Nothing is requested from outside.
 - **What's at the top of `public/`** that the app didn't put there: an environment file, a `.git` folder, PHP files besides `index.php`, database dumps and archives, and four known tools. Counts and kinds, never a file's name.
-  - On Laravel Cloud, the health check the platform puts in every app it runs isn't counted. The first three betas counted it, so both trial apps there showed one PHP file nobody had left.
+  - On Laravel Cloud, the health check the platform puts in every app it runs isn't counted.
 - Still plain files only, and still no command run. The server facts are for Debian and Ubuntu servers (the package list for Ubuntu only) and are left out in a container. The rest works wherever the app runs.
 - The time the minute report has for sending now starts after it has read the server, which takes a moment after a deploy or an upgrade.
 - CI holds each server fact against the server's own tools on Ubuntu 22.04 and 24.04 (`ss`, systemd and `ps`, `apt-mark`, `ufw`, `dpkg`, and apt's own account of every installed package), and asks the real Telescope, Horizon and Pulse on Laravel 11, 12 and 13. It runs PHP-FPM both ways: Ubuntu's own, and Ondřej Surý's from his own source, as a Forge server has it.
+- Tried first as four betas on a Forge server on DigitalOcean and two apps on Laravel Cloud, and held against the server's own tools there. `tests/RealServer/server-says.sh` asks them on a server where the tests can't run.
 - Needs a SkyLock from December 4, 2026 to be shown. An older one takes the report and ignores what's new, and isn't sent the package list.
 
 ## 0.6.3
