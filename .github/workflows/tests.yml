@@ -141,7 +141,9 @@ jobs:
       - name: Two database accounts on each server, a superuser and one of an app's own
         run: |
           sudo -u postgres psql -v ON_ERROR_STOP=1 -c "create role skylock_real_super login superuser password 'real-server-only'" -c "create role skylock_real_app login password 'real-server-only'"
-          sudo mysql -e "create database skylock_real_app; create user 'skylock_real_super'@'localhost' identified by 'real-server-only'; grant all privileges on *.* to 'skylock_real_super'@'localhost' with grant option; create user 'skylock_real_app'@'localhost' identified by 'real-server-only'; grant all privileges on skylock_real_app.* to 'skylock_real_app'@'localhost';"
+          # A fresh MySQL lets root in over its socket. The one GitHub's runners come with has the password its image documents.
+          accounts="create database skylock_real_app; create user 'skylock_real_super'@'localhost' identified by 'real-server-only'; grant all privileges on *.* to 'skylock_real_super'@'localhost' with grant option; create user 'skylock_real_app'@'localhost' identified by 'real-server-only'; grant all privileges on skylock_real_app.* to 'skylock_real_app'@'localhost';"
+          sudo mysql -e "select 1" > /dev/null 2>&1 && sudo mysql -e "$accounts" || mysql -uroot -proot -e "$accounts"
           php -m | grep -i -E '^pdo_(mysql|pgsql)$'
 
       - name: Test
