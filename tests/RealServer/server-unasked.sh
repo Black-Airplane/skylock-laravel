@@ -14,12 +14,14 @@
 #   [tool]  a command, run as the app's user: the reporter never runs one
 #   [root]  only root can say
 #
-# It writes nothing. Besides reading, it:
+# It changes nothing. Besides reading, it:
 #   - boots each Laravel app once, as artisan would, and runs a few selects;
 #   - asks Composer for the advisories against each deployed lockfile;
 #   - requests ten addresses from each site, over loopback;
 #   - asks sshd, Redis and memcached one question each, over loopback;
-#   - fetches each package source's release file.
+#   - fetches each package source's release file;
+#   - asks apt why, for a source apt has stopped refreshing: apt refreshes that
+#     one source in a folder of its own under /tmp, which is removed again.
 # Asked as root, it puts every question for root first and then gives root up,
 # before Composer or the app runs: neither should run where sudo still answers.
 # (Composer forgets sudo's password itself each time it runs.) Each question to
@@ -32,6 +34,7 @@ set -u
 export LC_ALL=C
 
 me="$(id -un)"
+if [ "$(id -u)" = 0 ]; then echo "Run this as the app's user, not as root: it boots each app, and root would leave files behind that the app can't write."; exit 1; fi
 now="$(date +%s)"
 say() { printf '%s\n' "$*"; }
 fact() { printf '  %s: %s  [%s]\n' "$2" "$3" "$1"; }
@@ -229,9 +232,10 @@ sshd_reads() {
   done
   echo "$2"
 }
-fact file "PasswordAuthentication, as far as its config files say" "$(sshd_reads passwordauthentication "not set (sshd's own default is yes)")"
-fact file "PermitRootLogin, as far as its config files say" "$(sshd_reads permitrootlogin 'not set (the default is keys only)')"
-fact file "sshd config files this user can't read" "$unreadable of $(( ${#SSHD_FILES[@]} + unreadable ))$([ "$unreadable" -gt 0 ] && echo ', so the two answers above may be wrong')"
+blind="$([ "${#SSHD_FILES[@]}" -eq 0 ] && echo "can't tell: this user can read none of them")"
+fact file "PasswordAuthentication, as far as its config files say" "${blind:-$(sshd_reads passwordauthentication "not set (sshd's own default is yes)")}"
+fact file "PermitRootLogin, as far as its config files say" "${blind:-$(sshd_reads permitrootlogin 'not set (the default is keys only)')}"
+fact file "sshd config files this user can't read" "$unreadable of $(( ${#SSHD_FILES[@]} + unreadable ))$([ "$unreadable" -gt 0 ] && [ -z "$blind" ] && echo ', so the two answers above may be wrong')"
 offered="$(timeout 10 ssh -n -o BatchMode=yes -o PreferredAuthentications=none -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5 -p "$(sshd_reads port 22)" "$me@127.0.0.1" true 2>&1 | sed -n 's/.*Permission denied (\([a-z,-]*\)).*/\1/p' | head -1)"
 fact tool "ways of signing in sshd offers $me (asked over loopback, as a check from outside could)" "${offered:-couldn\'t ask}"
 if [ "$ROOT" = yes ]; then
@@ -498,7 +502,9 @@ for app in "${APPS[@]}"; do
     fi
     status="$(GIT_OPTIONAL_LOCKS=0 timeout 40 git -C "$dir" status --porcelain 2>/dev/null)"
     numstat="$(GIT_OPTIONAL_LOCKS=0 timeout 40 git -C "$dir" diff HEAD --numstat 2>/dev/null)"
-    fact tool "files changed on the server since the deploy (git)" "$(say "$status" | grep -cE '^.?[MADRC]'): their contents $(say "$numstat" | awk -F'\t' 'NF && !($1 == 0 && $2 == 0)' | wc -l), only who may read or run them $(say "$numstat" | awk -F'\t' 'NF && $1 == 0 && $2 == 0' | wc -l); by top folder: $(say "$numstat" | awk -F'\t' 'NF { top = $3; if (top ~ /\//) sub(/\/.*/, "/", top); else top = "(the top)"; n[top]++ } END { for (t in n) printf "%s%s x%s", (i++ ? ", " : ""), t, n[t] }' | some); files git doesn't know $(say "$status" | grep -c '^??')"
+    shared=""
+    if [ -L "$dir/storage" ]; then shared="; storage is left out: it's a link to a folder every deploy shares"; status="$(say "$status" | grep -vE '^.. storage(/|$)')"; numstat="$(say "$numstat" | awk -F'\t' '$3 !~ /^storage\//')"; fi
+    fact tool "files changed on the server since the deploy (git)" "$(say "$status" | grep -cE '^.?[MADRC]'): their contents $(say "$numstat" | awk -F'\t' 'NF && !($1 == 0 && $2 == 0)' | wc -l), only who may read or run them $(say "$numstat" | awk -F'\t' 'NF && $1 == 0 && $2 == 0' | wc -l); by top folder: $(say "$numstat" | awk -F'\t' 'NF { top = $3; if (top ~ /\//) sub(/\/.*/, "/", top); else top = "(the top)"; n[top]++ } END { for (t in n) printf "%s%s x%s", (i++ ? ", " : ""), t, n[t] }' | some); files git doesn't know $(say "$status" | grep -c '^??')$shared"
   else
     fact file "a git checkout" no
   fi
@@ -564,7 +570,7 @@ if [ "$(oom_kills)" != 0 ] && [ "$(oom_kills)" != unknown ]; then
   else hidden "which programs the kernel killed for want of memory"; fi
 fi
 [ -r /proc/pressure/memory ] && fact file "share of the last 5 minutes something waited on memory" "$(sed -n 's/^some.*avg300=\([0-9.]*\).*/\1%/p' /proc/pressure/memory)"
-fact file "clock kept in step (systemd-timesyncd)" "$(yn test -e /run/systemd/timesync/synchronized); what timedatectl says: $(timedatectl show -p NTPSynchronized --value 2>/dev/null | grep . || echo "couldn't ask")"
+fact tool "clock kept in step" "$(timedatectl show -p NTPSynchronized --value 2>/dev/null | grep . || echo "couldn't ask"), by $(for name in chronyd ntpd systemd-timesyn; do pgrep -x "$name" >/dev/null 2>&1 && echo "$name"; done | sed 's/^systemd-timesyn$/systemd-timesyncd/; s/^chronyd$/chrony/' | join | some 'nothing this could find')"
 fact file "the server's time zone" "$(cat /etc/timezone 2>/dev/null || echo unknown)"
 fact tool "the journal's size" "$(journalctl --disk-usage 2>/dev/null | grep -oE '[0-9.]+[KMGT]' | head -1 | grep . || echo "couldn't ask")"
 
@@ -574,23 +580,37 @@ unattended="$(apt-config dump 2>/dev/null | grep -E '^(Unattended-Upgrade|APT::P
 fact file "automatic updates install from" "$(sed -nE 's/^Unattended-Upgrade::(Allowed-Origins|Origins-Pattern):: "(.*)";$/\2/p' <<<"$unattended" | join ';' | grep . || echo nothing)"
 fact file "they restart the server themselves when an update needs it" "$(sed -nE 's/^Unattended-Upgrade::Automatic-Reboot "(.*)";$/\1/p' <<<"$unattended" | grep . || echo 'not set (no)')"
 fact file "packages they're told to leave alone" "$(grep -c '^Unattended-Upgrade::Package-Blacklist:: ' <<<"$unattended")"
+stamp() { local at; at="$(changed "/var/lib/apt/periodic/$1")"; if [ -n "$at" ]; then day "$at"; else echo 'no stamp'; fi; }
+on="$(sed -nE 's/^APT::Periodic::Unattended-Upgrade "(.*)";$/\1/p' <<<"$unattended" | tail -1)"
+fact tool "automatic updates are switched on, by apt's own settings" "$(case "$on" in ('') echo 'no (not set)' ;; (0) echo 'no (set to 0)' ;; (*) echo yes ;; esac)"
+fact file "and by the one file SkyLock reads for it (20auto-upgrades)" "$(grep -qE 'APT::Periodic::Unattended-Upgrade[[:space:]]+"1"' /etc/apt/apt.conf.d/20auto-upgrades 2>/dev/null && echo yes || echo no)"
+fact file "an automatic-update run last reached its end, and the nightly job last finished with no error" "$(stamp unattended-upgrades-stamp), $(stamp upgrade-stamp)"
+# The nightly job gives up before it starts when apt's own check fails, as it does after an upgrade that was cut short.
+fact file "packages dpkg left half installed" "$(awk '/^Status: / && $0 !~ /^Status: ((install|hold) ok installed|(deinstall|purge) ok config-files)$/ { n++ } END { print n + 0 }' /var/lib/dpkg/status 2>/dev/null)"
+fact file "work dpkg was stopped in the middle of (files waiting in /var/lib/dpkg/updates)" "$(ls /var/lib/dpkg/updates 2>/dev/null | grep -c .)"
+fact tool "packages that need another that isn't there (apt-get check)" "$(said="$(apt-get -s -qq check -o APT::Get::Show-User-Simulation-Note=false 2>&1)"; if [ -z "$said" ]; then echo none; else grep -m1 '^E:' <<<"$said" | cut -c1-160 | some 'apt complains'; fi)"
+holder="$(for lock in /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock; do inode="$(stat -c %i "$lock" 2>/dev/null)" || continue; awk -v inode="$inode" '{ n = split($6, part, ":"); if (part[n] == inode) print $5 }' /proc/locks 2>/dev/null; done | sort -un | head -1)"
+fact file "a program holds dpkg's lock right now, so nothing else can install" "$(if [ -z "$holder" ]; then echo no; else echo "yes: $(ps -o comm= -p "$holder" 2>/dev/null | some 'one this user can'\''t see'), running for $(ago "$(( now - $(ps -o etimes= -p "$holder" 2>/dev/null | tr -d ' ' | some 0) ))")"; fi)"
 for timer in apt-daily apt-daily-upgrade; do
   fact tool "$timer last ran, and runs next" "$(systemctl show "$timer.timer" -p LastTriggerUSec --value 2>/dev/null | grep . || echo unknown), $(systemctl show "$timer.timer" -p NextElapseUSecRealtime --value 2>/dev/null | grep . || echo unknown)"
 done
 # apt's own history: an upgrade the nightly job started, and one somebody started. Only the second moves a package from a source automatic updates don't install from.
 { zcat -f /var/log/apt/history.log.1.gz 2>/dev/null; cat /var/log/apt/history.log 2>/dev/null; } | awk '
-  /^Start-Date:/ { date = $2; nightly = 0; upgrade = 0 }
+  /^Start-Date:/ { if (open) { cut = date; cuts++ } date = $2; nightly = 0; upgrade = 0; open = 1 }
   /^Commandline:/ { nightly = ($2 ~ /\/unattended-upgrade$/) }
   /^Upgrade:/ { upgrade = 1 }
-  /^End-Date:/ { if (upgrade && nightly) { night = date; nights++ } else if (upgrade) { hand = date; hands++ } }
-  END { print "the nightly job last upgraded something|" (night ? night ", " nights " time(s) in apt\x27s two newest logs" : "not in apt\x27s two newest logs"); print "somebody last upgraded something by hand|" (hand ? hand ", " hands " time(s) in apt\x27s two newest logs" : "not in apt\x27s two newest logs") }' | while IFS='|' read -r label value; do fact file "$label" "$value"; done
+  /^Error:/ { failed = date; fails++ }
+  /^End-Date:/ { open = 0; if (upgrade && nightly) { night = date; nights++ } else if (upgrade) { hand = date; hands++ } }
+  END { if (open) { cut = date; cuts++ }
+    print "package runs that ended in an error|" (fails ? fails ", the last on " failed : "none in apt\x27s two newest logs")
+    print "package runs that started and never ended|" (cuts ? cuts ", the last on " cut : "none in apt\x27s two newest logs")
+    print "the nightly job last upgraded something|" (night ? night ", " nights " time(s) in apt\x27s two newest logs" : "not in apt\x27s two newest logs"); print "somebody last upgraded something by hand|" (hand ? hand ", " hands " time(s) in apt\x27s two newest logs" : "not in apt\x27s two newest logs") }' | while IFS='|' read -r label value; do fact file "$label" "$value"; done
 how="$(how_of "$UPGRADES_LOG")"
 if [ "$how" != none ]; then fact "$how" "errors and warnings in the automatic updates' own log" "$(count_in "$UPGRADES_LOG" "$UPGRADES_TROUBLE")"
 elif [ "$ROOT" = yes ]; then fact root "the automatic updates' own log" "there is none"
 else hidden "errors in the automatic updates' own log"; fi
 # apt's own stamps. The nightly refresh touches the first only when every source answered, the second when any did.
 # SkyLock shows the second as "lists refreshed", so one source apt can't refresh hides behind the rest.
-stamp() { local at; at="$(changed "/var/lib/apt/periodic/$1")"; if [ -n "$at" ]; then day "$at"; else echo 'no stamp'; fi; }
 fact file "apt's nightly refresh last ended with no error" "$(stamp update-stamp)"
 fact file "apt last refreshed at least one source (what SkyLock shows as its lists refreshed)" "$(stamp update-success-stamp)"
 # Each source: when apt last rewrote its release file here, when that copy was published, and when the source's own
@@ -602,6 +622,21 @@ copy_of() {
   name="${shown//_/%5f}"; name="${name//\//_}"; copy="/var/lib/apt/lists/${name}dists_${2//\//_}_InRelease"
   [ -e "$copy" ] || copy="${copy%InRelease}Release"
   echo "$copy"
+}
+# Why apt can't refresh a source: apt is asked, as this user, to refresh that one source's release file into a folder
+# of its own, beside a copy of the one the server has. apt then says what the nightly job only tells root's log.
+why_not() {  # $1 the source's address, $2 the server's copy of its release file
+  local shown="${1#*://}" file where said skip=() target
+  file="$(grep -rlF -- "${shown%/}" /etc/apt/sources.list /etc/apt/sources.list.d 2>/dev/null | grep -E '\.(list|sources)$' | head -1)"
+  [ -n "$file" ] || { echo "no file in /etc/apt names it"; return; }
+  where="$(mktemp -d 2>/dev/null)" || { echo "apt couldn't be asked: no folder to work in"; return; }
+  mkdir -p "$where/lists/partial" "$where/cache/archives/partial"
+  cp -p "$2" "${2%Release}Release.gpg" "$where/lists/" 2>/dev/null
+  # Only the release file is wanted: the package lists behind it are large and say nothing more.
+  while read -r target; do skip+=(-o "Acquire::IndexTargets::${target}::DefaultEnabled=false"); done < <(apt-config dump 2>/dev/null | sed -nE 's/^Acquire::IndexTargets::([a-z-]+::[^: ]+) "";$/\1/p')
+  said="$(timeout 60 apt-get update -o Dir::State::lists="$where/lists" -o Dir::Cache="$where/cache" -o Dir::Etc::sourcelist="$file" -o Dir::Etc::sourceparts=- -o Debug::NoLocking=true -o APT::Get::List-Cleanup=false "${skip[@]}" 2>&1)"
+  rm -rf "$where"
+  grep -E '^(E|W): ' <<<"$said" | grep -vE 'Some index files failed|previous index files will be used|Failed to fetch' | head -1 | cut -c4-260 | some 'apt, asked just now, refreshed it without complaint'
 }
 looked=0
 for target in "${TARGETS[@]}"; do
@@ -626,7 +661,7 @@ for target in "${TARGETS[@]}"; do
     if [ "$has" -eq 0 ]; then echo "the source couldn't be asked"
     elif [ "$has" -le "$had" ]; then echo 'the same as the source'
     else echo "the source's own is $(now="$has" ago "$had") newer"; fi
-  )$([ "$kept" -lt $(( looked - 86400 )) ] && echo "; apt didn't refresh it when it last refreshed the others")$([ -n "$renamed" ] && echo "; it calls itself something else now (${renamed% }), which apt refuses until someone accepts it")"
+  )$([ "$kept" -lt $(( looked - 86400 )) ] && echo "; apt didn't refresh it when it last refreshed the others. Asked why, apt says: $(why_not "$address" "$copy")")$([ -n "$renamed" ] && echo "; it calls itself something else now (${renamed% }), which apt refuses until someone accepts it")"
 done
 if command -v pro >/dev/null 2>&1; then
   pro_says="$(timeout 90 pro security-status --format json 2>/dev/null)"
@@ -658,7 +693,7 @@ say "  the provider's snapshots, and Forge's own database backups: not on the se
 say
 say "== 13. Running or installed outside the package list (SkyLock today: a count of programs in /usr/local/bin)"
 fact file "snaps" "$(ls /snap 2>/dev/null | grep -vxE 'bin|README' | join | grep . || echo none)"
-fact file "folders in /opt" "$(ls /opt 2>/dev/null | join | grep . || echo none)"
+fact file "names in /opt" "$(ls /opt 2>/dev/null | join | grep . || echo none)"
 if command -v docker >/dev/null 2>&1; then
   containers="$(docker ps -q 2>/dev/null | wc -l)"
   if docker ps >/dev/null 2>&1; then fact tool "Docker containers running" "$containers"; elif [ "$ROOT" = yes ]; then fact root "Docker containers running" "${R_DOCKER:-0}"; else hidden "Docker containers running"; fi
@@ -711,16 +746,15 @@ if sudo -n true 2>/dev/null; then
 fi
 
 # Everything is printed as it's found, and counted on the way past.
-main </dev/null | {
-  tee /dev/fd/3 | awk '
-    /\[(file|app|tool|root)\]$/ { got[$NF]++ }
-    /: only root can say$/ { line = $0; sub(/^ +/, "", line); sub(/: only root can say$/, "", line); hidden[++count] = line }
-    END {
-      print ""; print "== In all"
-      printf "  the reporter could read from a plain file: %d\n  the reporter could ask PHP or the app: %d\n  needed a command: %d\n  needed root: %d\n", got["[file]"], got["[app]"], got["[tool]"], got["[root]"]
-      if (count) { print "  only root could say, and nobody asked as root:"; for (i = 1; i <= count; i++) print "    " hidden[i] }
-    }'
-} 3>&1
+main </dev/null | awk '
+  { print; fflush() }
+  /\[(file|app|tool|root)\]$/ { got[$NF]++ }
+  /: only root can say$/ { line = $0; sub(/^ +/, "", line); sub(/: only root can say$/, "", line); hidden[++count] = line }
+  END {
+    print ""; print "== In all"
+    printf "  the reporter could read from a plain file: %d\n  the reporter could ask PHP or the app: %d\n  needed a command: %d\n  needed root: %d\n", got["[file]"], got["[app]"], got["[tool]"], got["[root]"]
+    if (count) { print "  only root could say, and nobody asked as root:"; for (i = 1; i <= count; i++) print "    " hidden[i] }
+  }'
 say "  it took $SECONDS seconds"
 say
 say "done"
