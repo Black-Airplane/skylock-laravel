@@ -666,7 +666,7 @@ final class Stack
     /**
      * Where it runs, from a fixed list: worked out here, so no variable name leaves the app.
      */
-    private static function hosting(): ?string
+    public static function hosting(): ?string
     {
         foreach (self::HOSTING_VARIABLES as $variable => $hosting) {
             if (getenv($variable) !== false) {
