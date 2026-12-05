@@ -125,12 +125,24 @@ it('never takes an exception’s text or trace, except to tell a missing table a
         ->toBe(['HealthChecks.php' => ['getmessage']]);
 });
 
-it('reads what the kernel says of a process and nothing a process holds: no command line, environment or open file', function () {
+it('reads what the kernel says of a process and nothing a process holds: no environment or open file, and a command line only of the app’s own workers', function () {
+    $named = [];
     foreach (sourceTokens() as $path => $tokens) {
         foreach ($tokens as $token) {
-            expect($token->is([T_CONSTANT_ENCAPSED_STRING, T_ENCAPSED_AND_WHITESPACE]) && preg_match('#cmdline|environ|/(maps|smaps|exe|cwd|fd|mem|root|io)\b#', $token->text) === 1)->toBeFalse("{$path} line {$token->line}: {$token->text}");
+            if (! $token->is([T_CONSTANT_ENCAPSED_STRING, T_ENCAPSED_AND_WHITESPACE])) {
+                continue;
+            }
+
+            expect(preg_match('#environ|/(maps|smaps|exe|fd|mem|root|io)\b#', $token->text) === 1)->toBeFalse("{$path} line {$token->line}: {$token->text}");
+            if (preg_match('#cmdline|/cwd\b#', $token->text) === 1) {
+                $named[$path][] = trim($token->text, '\'"');
+            }
         }
     }
+
+    // From 0.8, one class: which folder a process runs in says whether it's this app's, and only then is its
+    // command line read, for `artisan` and the word after it. Nothing else of it is kept or sent (see Workers).
+    expect($named)->toBe(['Workers.php' => ['/cwd', '/cmdline']]);
 });
 
 it('builds a request in one place, to ask a dashboard’s own check as a visitor, and signs nobody in', function () {

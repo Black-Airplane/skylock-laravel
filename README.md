@@ -53,9 +53,10 @@ Only these, and nothing else:
   - Whether an error monitor (Sentry, Bugsnag, Flare, Honeybadger, Rollbar, Nightwatch) is configured: one boolean.
   - From 0.7, on a Debian or Ubuntu server (not in a container), what the server itself is doing. See [The server](#the-server).
   - From 0.7, wherever the app runs, what a deploy left in it that production doesn't need. See [The app's install](#the-apps-install).
+  - From 0.8, what quietly stops a server patching itself, how much memory it has and how often it ran out (see [The server](#the-server)); and which of the app's workers are running and whether a deploy left any on old code, how many failed jobs it keeps, whether it signs in to its database as a superuser, and whether its checkout keeps a sign-in token (see [The app at work](#the-app-at-work)).
 - **From 0.7, an Ubuntu server's packages, when they change:** the installed packages a public source carries, each with its version and the sources that have it or a newer one. A package no public source carries is counted and never named. See [The server's packages](#the-servers-packages).
 
-  It reads plain files and asks PHP and the app's own connections; it never runs a command. Anything it can't read is sent as nothing.
+  It reads plain files and asks PHP and the app's own connections; it never runs a command. From 0.8 it asks the app's database two more things, each one read-only select that's written out under [The app at work](#the-app-at-work). Anything it can't read is sent as nothing.
 - **When your schedule changes:** each scheduled task's cron expression, time zone, a label and a key that's a hash of its full command. The label is the task's `->description()` if it has one. Otherwise it's a single name taken from the command and nothing else: the artisan command (`backup:run`) or the program's file name (`sync.sh`), never a variable set in front of it, a path, a URL or an argument; a command with no plain name is "Scheduled task". Tasks limited to other environments (`->environments('production')` on staging) are left out: they never run there.
 - **When a scheduled task starts, finishes or fails:** its key, and how long it took, sent with the next minute report (see [Task events](#task-events)). A task that repeats within the minute (`everyFifteenSeconds()` and the like) is reported for its first run each minute, every failure, and the first success after one.
 - **When the scheduler skips a task that was due:** its key, and why, as one of three words: `condition` (its own `when()`, `skip()`, `between()` or the like said not to run), `overlapping` (an earlier run still holds its `withoutOverlapping()` lock) or `paused` (`schedule:pause`). Laravel says only that it skipped the task, so the reporter asks what Laravel asked, in the same order. SkyLock counts only `condition` as on time; a held lock or a paused schedule still makes the task late, with that as the cause. A skip it can't explain (the cache can't be read) isn't sent, so the task goes late as it always did. A task that repeats within the minute has its skips sent once a minute, and again when the reason changes.
@@ -63,14 +64,20 @@ Only these, and nothing else:
 
 ### The server
 
-From 0.7 the reporter says more about the server than what the app itself uses. All of it is read from files any user can read. SkyLock shows it and doesn't judge it yet.
+From 0.7 the reporter says more about the server than what the app itself uses. All of it is read from files any user can read. SkyLock holds some of it to a rule and shows the rest.
 
 - **Whether automatic updates ran.** Being switched on doesn't say they did. Three days, from the stamp files apt keeps for itself in `/var/lib/apt/periodic`: when apt last refreshed its lists, when an automatic update last ran to its end, and when the daily job last finished without an error. Days, not times.
+- **Whether automatic updates are switched on, from 0.8 as apt itself reads its settings:** every file in `/etc/apt/apt.conf.d` in the order of their names, then `/etc/apt/apt.conf`, the last one to set `APT::Periodic::Unattended-Upgrade` winning, written either way apt allows. Before 0.8 only `20auto-upgrades` was read, which is where Ubuntu switches them on and not always where a server switches them off. Only that one setting is looked for, and a yes or no leaves the server.
+- **From 0.8, what stops them quietly.** A server can have automatic updates on, a fresh "refreshed" stamp, and still hear of nothing new:
+  - *The day apt's refresh last ended with no error* (`update-stamp`). The stamp 0.7 reads is touched when any source answers.
+  - *The sources apt left behind when it last refreshed the rest.* apt puts each source's release file beside its lists again on every refresh, changed or not, so one a day older than the newest is one it couldn't refresh: the source renamed itself, its key ran out, or it's gone. A source in the reporter's [fixed table](#the-servers-packages) is named, by its id and suite, with the day it was last refreshed. Any other is counted.
+  - *How many packages dpkg left partway through installing* (unpacked and not set up, or to be installed again), from dpkg's own list. An upgrade that was cut short leaves these, and apt refuses every other install until someone finishes it. A count, never a name.
+- **From 0.8, how much memory and swap the server has, and how many times its kernel has killed a process for want of memory since it started,** with the day that was (`/proc/meminfo`, `/proc/vmstat`). How much is free this minute isn't sent: one reading an hour says little.
 - **How many installed packages are held back from updates** (`apt-mark hold`), from dpkg's own list. A count, never a name.
 - **The TCP ports the server listens on, and where each is bound:** a port number and one of four words, `loopback` (this server only), `private`, `public` or `any` (every address). From the kernel's own table (`/proc/net/tcp` and `tcp6`). Never an address, and never what listens there, which the table doesn't say. A port in the range Linux hands out to programs that didn't ask for one, bound on this server only, is left out. Listening isn't reachable: a firewall in front of the server decides that, and the reporter can't see one.
 - **Whether ufw is switched on,** from `/etc/ufw/ufw.conf`. Not installed is off. It says nothing of a firewall in front of the server.
 - **Which of nine programs are running, since when, and when each one's program on disk was last replaced:** `nginx`, `php-fpm`, `mysqld`, `mariadbd`, `postgres`, `redis-server`, `valkey-server`, `memcached` and `sshd`, and nothing else. An upgrade replaces the program, and what's running stays the old one until it's restarted, so the two times together show a fix that's installed and not yet at work.
-  - The main process of each, from what the kernel says about it (`/proc/<id>/stat`). The reporter never reads a process's command line or environment.
+  - The main process of each, from what the kernel says about it (`/proc/<id>/stat`). The reporter never reads the command line of any of them, or of any process but the app's own workers (from 0.8, see [The app at work](#the-app-at-work)), and never reads any process's environment.
   - PHP-FPM and PostgreSQL also say which version (`8.4`, `17`), since a server can run several.
   - "Since when" is two times, `startedAt` and `startedAtLatest`: the earliest and the latest the process can have started running the program it runs now. They're the same whenever the reporter can tell exactly, which is nearly always.
   - PHP-FPM and sshd load a new program on reload without becoming a new process. One that keeps a process id file writes it again when it does, so it counts as running from the later of when its process started and when it last wrote that file.
@@ -119,6 +126,40 @@ For each named package: its name, version, architecture, the sources that carry 
   - CI asks the real Telescope, Horizon and Pulse on Laravel 11, 12 and 13, and holds each answer against what a visitor's request gets.
 - **What's at the top of `public/`** besides the app's own files: whether there's an environment file (`.env`, `.env.backup`) or a `.git` folder, how many PHP files besides `index.php`, how many database dumps and archives (by how their names end: `.sql`, `.zip`, `.tar.gz` and the like), and which of four tools by the name each is usually left under: `adminer`, `phpinfo`, `phpmyadmin` and `tinyfilemanager`. Only the top of the folder is listed, no file is opened, and no file's name is sent.
   - On Laravel Cloud, the health check the platform puts there itself (`healthz-TGFyYXZlbCBDbG91ZCAK.php`, in every app it runs) isn't counted. Anywhere else a file by that name is.
+
+### The app at work
+
+From 0.8, four things about the app that nothing else says. SkyLock shows them and doesn't judge them yet.
+
+- **Which of the app's workers are running, and whether a deploy left any on old code.** A queue worker, Horizon, Reverb or Octane loads the app once and keeps it, so a deploy that doesn't restart one leaves the old code at work: a fix that's deployed isn't running.
+  - For each kind running: how many, how many are from before the deploy that's live, and when the oldest started. And when that deploy went live, as far as the server shows.
+  - The kinds are a fixed list of ten artisan commands: `queue:work`, `queue:listen`, `horizon`, `reverb:start`, `octane:start`, `pulse:check`, `pulse:work`, `schedule:work`, `nightwatch:agent` and `inertia:start-ssr`.
+  - **This is the one place the reporter reads a command line,** and it's the app's own. It looks only at processes running in the app's folder or an earlier deploy of it (`/proc/<id>/cwd`, which the kernel shows to that process's own user and nobody else), and of each one's command line (`/proc/<id>/cmdline`) it looks for `artisan` and the word after it. Only when that word is on the list does anything leave the server, and then only the word. Never an argument, a queue's name, a connection or a path. A command that isn't on the list is never sent, counted or kept.
+  - Which deploy a worker belongs to: where every deploy has a folder of its own (`releases/…` beside a `current` link), the folder it runs in says, and the deploy went live when the link last moved. Where a deploy changes one folder in place, a worker is from before it when it started before the checkout last moved (`.git/logs/HEAD`). Where neither is there to read, the count of old ones is null.
+  - On a Debian or Ubuntu server only, not in a container. Read with the rest, so at most an hour old, and again within a minute of a deploy.
+- **How many failed jobs the app keeps, and the day of the oldest.** A queue that fails quietly shows nowhere else: the minute report counts the last hour's only. One read-only select, where failed jobs are kept in a database table:
+
+  ```sql
+  select count(*) as failed, min(failed_at) as oldest from failed_jobs
+  ```
+
+  A count and a day. It never reads a job: not its name, what it carried, or why it failed.
+- **Whether the app signs in to its database as a superuser.** An account that can do anything on the database server turns one flaw in the app into every database there, and on PostgreSQL into the server's files and programs too. One read-only select about the app's own account, answered yes or no:
+
+  ```sql
+  -- PostgreSQL
+  select case when rolsuper then 1 else 0 end as answer from pg_roles where rolname = current_user
+  -- MySQL and MariaDB: may it reconfigure the server, or make accounts?
+  select count(*) as answer from information_schema.user_privileges
+    where replace(grantee, '''', '') = current_user() and privilege_type in ('SUPER', 'CREATE USER')
+  ```
+
+  The account's name never leaves the app. Null for any other database, or when it couldn't ask.
+- **Whether the app's checkout keeps a sign-in token in its remote's address** (`https://name:token@github.com/…` in `.git/config`, where a deploy tool or a person put it), and whether every account on the server can read that file. A token there opens whatever its owner can open, to anyone who can read the file, for as long as it lasts.
+  - What leaves is the kind of token and a yes or no. The kind is known by how the token starts, which is all of it that's ever looked at: `github-app`, `github-personal`, `github-oauth`, `github-app-user`, `gitlab-personal`, `other` for one it doesn't know, or `none`.
+  - Never the token or any part of it, the address, the repository or who it signs in as.
+
+Those two selects and the health checks' own (`select 1`, the oldest waiting job and the last hour's failed ones) are every query the reporter writes, and all of them only read. What it notes between reports goes through Laravel's cache, wherever the app keeps that.
 
 ### Task events
 

@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.8.0 (beta)
+
+What quietly stops a server patching itself, and four things about the app at work that nothing else says. SkyLock shows all of it and judges none of it yet.
+
+- **Whether automatic updates are switched on is read as apt reads it:** every file in `/etc/apt/apt.conf.d` in order, then `/etc/apt/apt.conf`, the last to set it winning, written either way apt allows. Before, only `20auto-upgrades` was read, so a server that switched them off in another file was sent as having them on.
+- **The day apt's refresh last ended with no error,** beside the day any source last answered, which is all 0.7 could say.
+- **The sources apt left behind when it last refreshed the rest:** a source that renamed itself, whose key ran out, or that's gone. One in the fixed table is named with the day it was last refreshed; any other is counted. The first server surveyed had run for months on a PHP source that had stopped answering, with automatic updates on and every stamp fresh.
+- **How many packages dpkg left half installed.** apt refuses every other install until someone finishes them.
+- **How much memory and swap the server has, and how many times its kernel has killed a process for want of memory** since it started.
+- **Which of the app's workers are running, and how many a deploy left on old code:** queue workers, Horizon, Reverb, Octane and six more, from a fixed list of artisan commands.
+  - **This changes a promise.** Until now the reporter never read a process's command line. It now reads the command line of processes running in the app's own folder (or an earlier deploy of it), looks for `artisan` and the word after it, and sends that word only when it's on the list. Never an argument, a queue's name or a path, and never another app's process: the kernel shows which folder a process runs in to that process's own user only. The tests hold it to one class (`Workers`), and to sending nothing a command line carried but the word.
+- **How many failed jobs the app keeps, and the day of the oldest.** One read-only select of a count and a date. It never reads a job.
+- **Whether the app signs in to its database as a superuser** (PostgreSQL's `rolsuper`; on MySQL and MariaDB, `SUPER` or `CREATE USER` on the whole server). One read-only select about the app's own account. A yes or no; the account's name stays in the app.
+- **Whether the app's checkout keeps a sign-in token in its remote's address, and whether every account on the server can read the file it's in.** The kind of token from a fixed list, by how it starts. Never the token, the address or the repository.
+- Both selects are written out in the README, with every other query the reporter runs.
+- Read with the rest of what the app runs on: at most once an hour, and within a minute of a deploy. None of it is in the minute report.
+- CI holds the new facts against a real Ubuntu 22.04 and 24.04: apt's settings against `apt-config`, written each way apt allows; half-installed packages against `dpkg-query`, with one left unpacked; that apt puts every source's release file there again on a refresh; memory against the kernel's own files; real workers started, one from before a deploy, with arguments that must not leave; and the superuser select against a real PostgreSQL and MySQL, each with a superuser and an account of an app's own.
+- `tests/RealServer/server-unasked.sh` now says why apt couldn't refresh a source when the only line that says so is apt's "Failed to fetch". It threw that line away, so a source apt couldn't reach read as refreshed without complaint.
+- Needs a SkyLock that knows the new keys to be shown. An older one takes the report and ignores them.
+
 ## 0.7.0
 
 The reporter says what the server itself is doing, not only what the app uses, and what a deploy left in the app that production doesn't need. SkyLock shows all of it and judges none of it yet.

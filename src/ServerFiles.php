@@ -18,6 +18,14 @@ final class ServerFiles
     public static string $root = '';
 
     /**
+     * Tests say when a file was put where it is, by its path on disk: a
+     * file's status time can't be set, only waited for.
+     *
+     * @var array<string, int>
+     */
+    public static array $placed = [];
+
+    /**
      * Lists in the format dpkg and apt share are read this much at a time,
      * whole entries only, so none of them is ever in memory at once:
      * Ubuntu's security lists run to tens of megabytes late in a release's life.
@@ -88,11 +96,65 @@ final class ServerFiles
      */
     public static function placedAt(string $file): ?int
     {
-        $path = self::$root.$file;
+        return self::placedAtPath(self::$root.$file);
+    }
+
+    /**
+     * The same for a file at a path as given: one found by matching().
+     */
+    public static function placedAtPath(string $path): ?int
+    {
         clearstatcache(true, $path);
-        $placed = @is_file($path) ? @filectime($path) : false;
+        $placed = @is_file($path) ? (self::$placed[$path] ?? @filectime($path)) : false;
 
         return $placed === false ? null : $placed;
+    }
+
+    /**
+     * When a file at a path as given (one of the app's own) was last written.
+     */
+    public static function changedAtPath(string $path): ?int
+    {
+        clearstatcache(true, $path);
+        $changed = @is_file($path) ? @filemtime($path) : false;
+
+        return $changed === false ? null : $changed;
+    }
+
+    /**
+     * Where a link at a path as given points, as it's written: the folder a
+     * process runs in (/proc/<id>/cwd, which the kernel shows only to the
+     * process's own user). Null when it isn't a link, or can't be read.
+     */
+    public static function linkTarget(string $path): ?string
+    {
+        $target = @is_link($path) ? @readlink($path) : false;
+
+        return $target === false ? null : $target;
+    }
+
+    /**
+     * When a link at a path as given was last pointed somewhere: for the
+     * link a deploy moves to its new folder, when that deploy went live.
+     */
+    public static function linkChangedAt(string $path): ?int
+    {
+        clearstatcache(true, $path);
+        $link = @is_link($path) ? @lstat($path) : false;
+
+        return is_array($link) ? $link['mtime'] : null;
+    }
+
+    /**
+     * Whether every account on the server can read a file at a path as
+     * given, by its mode. Null when it isn't there to see.
+     */
+    public static function readableByAll(string $path): ?bool
+    {
+        clearstatcache(true, $path);
+        $mode = @is_file($path) ? @fileperms($path) : false;
+
+        return $mode === false ? null : ($mode & 0004) === 0004;
     }
 
     /**

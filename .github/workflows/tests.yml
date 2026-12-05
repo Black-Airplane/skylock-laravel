@@ -81,6 +81,7 @@ jobs:
       - uses: shivammathur/setup-php@v2
         with:
           php-version: '8.4'
+          extensions: pdo_mysql, pdo_pgsql
           coverage: none
 
       - run: composer update --prefer-dist --no-interaction --no-progress
@@ -133,6 +134,15 @@ jobs:
           sudo apt-get update -qq
           ls /var/lib/apt/lists | sed -E 's/_dists_.*//' | sort | uniq -c
           apt-cache policy redis-server | head -3
+
+      # From 0.8 the reporter asks the app's database whether its own account is a superuser: held
+      # against a real PostgreSQL and MySQL, each with an account as Forge gives an app and one as an
+      # app should have. The password is for these two accounts, on this runner.
+      - name: Two database accounts on each server, a superuser and one of an app's own
+        run: |
+          sudo -u postgres psql -v ON_ERROR_STOP=1 -c "create role skylock_real_super login superuser password 'real-server-only'" -c "create role skylock_real_app login password 'real-server-only'"
+          sudo mysql -e "create database skylock_real_app; create user 'skylock_real_super'@'localhost' identified by 'real-server-only'; grant all privileges on *.* to 'skylock_real_super'@'localhost' with grant option; create user 'skylock_real_app'@'localhost' identified by 'real-server-only'; grant all privileges on skylock_real_app.* to 'skylock_real_app'@'localhost';"
+          php -m | grep -i -E '^pdo_(mysql|pgsql)$'
 
       - name: Test
         run: vendor/bin/pest tests/RealServerTest.php

@@ -56,6 +56,19 @@ const SENT = [
         'app', 'app.devPackages', 'app.devTools', 'app.devTools.*',
         'app.dashboards', 'app.dashboards.*.name', 'app.dashboards.*.enabled', 'app.dashboards.*.open', 'app.dashboards.*.defaultPath',
         'app.public', 'app.public.envFile', 'app.public.gitFolder', 'app.public.phpFiles', 'app.public.known', 'app.public.known.*', 'app.public.dumps',
+        // From 0.8: what stops updates quietly. Days, counts, and a source's id from the reporter's own table.
+        'patching.listsRefreshedCleanlyOn', 'patching.halfInstalled',
+        'patching.sourcesNotRefreshed', 'patching.sourcesNotRefreshed.named', 'patching.sourcesNotRefreshed.named.*.id', 'patching.sourcesNotRefreshed.named.*.suite', 'patching.sourcesNotRefreshed.named.*.since', 'patching.sourcesNotRefreshed.unnamed',
+        // The server's memory: sizes, a count and a day.
+        'server.memory', 'server.memory.totalMb', 'server.memory.swapMb', 'server.memory.oomKills', 'server.memory.bootedOn',
+        // Whether the app's database account is a superuser: yes or no.
+        'database.superuser',
+        // The kind of token in the git remote, from a fixed list, and whether everyone can read its file.
+        'app.git', 'app.git.remoteToken', 'app.git.configReadableByAll',
+        // This app's workers: a word from a fixed list, counts and times.
+        'app.workers', 'app.workers.deployedAt', 'app.workers.running', 'app.workers.running.*.kind', 'app.workers.running.*.count', 'app.workers.running.*.stale', 'app.workers.running.*.oldestStartedAt',
+        // How many failed jobs it keeps, and the day of the oldest.
+        'app.failedJobs', 'app.failedJobs.count', 'app.failedJobs.oldestOn',
     ],
     'PUT schedule' => ['tasks.*.key', 'tasks.*.label', 'tasks.*.expression', 'tasks.*.timezone'],
     'POST task-events' => ['key', 'event', 'reason', 'durationMs'],
@@ -199,7 +212,7 @@ it('sends these fields about an Ubuntu server’s patching, and nothing else', f
     ubuntuServer();
 
     expect(array_diff(fieldsIn(['patching' => ubuntuPatching()]), SENT['PUT stack']))->toBe([])
-        ->and(array_keys((array) ubuntuPatching()))->toBe(['securityUpdates', 'restartPending', 'restartPendingSince', 'restartForKernel', 'kernel', 'autoUpdates', 'extendedSupport', 'listsRefreshedOn', 'autoUpdatesRanOn', 'autoUpdatesSucceededOn', 'held']);
+        ->and(array_keys((array) ubuntuPatching()))->toBe(['securityUpdates', 'restartPending', 'restartPendingSince', 'restartForKernel', 'kernel', 'autoUpdates', 'extendedSupport', 'listsRefreshedOn', 'autoUpdatesRanOn', 'autoUpdatesSucceededOn', 'held', 'listsRefreshedCleanlyOn', 'sourcesNotRefreshed', 'halfInstalled']);
 });
 
 it('sends the web PHP only as a version and a SAPI name, whatever the cache holds', function (mixed $kept, ?array $read) {

@@ -236,6 +236,19 @@ function installedPackage(string $package, string $version, string $architecture
 }
 
 /**
+ * One of Stack's own readers, called directly so it runs on any system.
+ */
+function stackReads(string $fact): mixed
+{
+    return Closure::bind(fn (): mixed => Stack::{$fact}(), null, Stack::class)();
+}
+
+function isoTime(int $at): string
+{
+    return gmdate('Y-m-d\TH:i:s\Z', $at);
+}
+
+/**
  * What it reads about patching on an Ubuntu server. Called directly, so it
  * runs anywhere: telling which system this is reads /etc, which is Linux only.
  *

@@ -636,7 +636,10 @@ why_not() {  # $1 the source's address, $2 the server's copy of its release file
   while read -r target; do skip+=(-o "Acquire::IndexTargets::${target}::DefaultEnabled=false"); done < <(apt-config dump 2>/dev/null | sed -nE 's/^Acquire::IndexTargets::([a-z-]+::[^: ]+) "";$/\1/p')
   said="$(timeout 60 apt-get update -o Dir::State::lists="$where/lists" -o Dir::Cache="$where/cache" -o Dir::Etc::sourcelist="$file" -o Dir::Etc::sourceparts=- -o Debug::NoLocking=true -o APT::Get::List-Cleanup=false "${skip[@]}" 2>&1)"
   rm -rf "$where"
-  grep -E '^(E|W): ' <<<"$said" | grep -vE 'Some index files failed|previous index files will be used|Failed to fetch' | head -1 | cut -c4-260 | some 'apt, asked just now, refreshed it without complaint'
+  # apt's two closing lines say nothing of why. A line of its own does; failing that, what apt says of the fetch
+  # itself is the reason (it used to be thrown away, and a source apt couldn't reach read as refreshed).
+  said="$(grep -E '^(E|W): ' <<<"$said" | grep -vE 'Some index files failed|previous index files will be used')"
+  { grep -v 'Failed to fetch' <<<"$said"; sed -nE 's/^(E|W): Failed to fetch [^ ]+ +/\1: it couldn'"'"'t be fetched: /p' <<<"$said"; } | grep . | head -1 | sed -E 's/ \([0-9a-fA-F.:]+\)//g' | cut -c4-260 | some 'apt, asked just now, refreshed it without complaint'
 }
 looked=0
 for target in "${TARGETS[@]}"; do

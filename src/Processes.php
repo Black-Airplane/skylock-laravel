@@ -227,7 +227,19 @@ final class Processes
         return preg_match(self::CONTAINED, (string) ServerFiles::read("/proc/{$id}/cgroup", self::STAT_BYTES)) === 1;
     }
 
-    private static function bootedAt(): ?int
+    /**
+     * When a process started, from what the kernel says about it
+     * (/proc/<id>/stat) and when the server booted. Null for a line that
+     * isn't one.
+     */
+    public static function startedAt(string $stat, int $booted): ?int
+    {
+        $process = self::process($stat);
+
+        return $process === null ? null : $booted + intdiv($process['ticks'], self::TICKS_A_SECOND);
+    }
+
+    public static function bootedAt(): ?int
     {
         return preg_match('/^btime (\d+)$/m', (string) ServerFiles::read('/proc/stat', self::BOOT_BYTES), $boot) === 1 ? (int) $boot[1] : null;
     }
