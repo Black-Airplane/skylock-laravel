@@ -139,6 +139,16 @@ jobs:
         env:
           SKYLOCK_REAL_SERVER: '1'
 
+      # The survey of what SkyLock doesn't ask yet (tests/RealServer/server-unasked.sh) has to run through on a
+      # real Ubuntu, with every question for root answered: a runner's sudo asks for no password.
+      - name: The survey of what SkyLock doesn't ask yet runs through
+        run: |
+          bash tests/RealServer/server-unasked.sh > unasked.txt 2> unasked.err || { cat unasked.txt unasked.err; exit 1; }
+          cat unasked.txt unasked.err
+          tail -1 unasked.txt | grep -qx done
+          grep -q 'asking as root too: yes' unasked.txt
+          ! grep -q 'only root can say' unasked.txt
+
   dashboards:
     # What Telescope, Horizon and Pulse's own checks answer a visitor, asked of the real packages
     # and held against what a visitor's request gets (tests/RealDashboardsTest.php).

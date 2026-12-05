@@ -204,6 +204,15 @@ ssh forge@<server> 'bash -s' < tests/RealServer/server-says.sh
 
 Unlike the reporter it prints names (every package source's address, and the programs installed by hand), so read it before you share it.
 
+`tests/RealServer/server-unasked.sh` asks a server about what SkyLock doesn't show yet: how SSH lets people in, ufw's rules, who the databases and caches answer, the certificates on disk, each site's nginx settings, PHP's settings for the web, each app's files and configuration, what runs outside the apps, automatic updates, old code still running, and backups. Every answer is marked with who could send it: the reporter from a plain file, the reporter by asking PHP or the app, a command, or root only. That says what the reporter can learn next, and what needs another way in.
+
+```bash
+ssh forge@<server> 'bash -s' < tests/RealServer/server-unasked.sh              # as the app's user
+ssh -t forge@<server> "$(cat tests/RealServer/server-unasked.sh)"              # sudo asks for its password, and root's answers are added
+```
+
+It changes nothing. It does boot each Laravel app once and run a few selects, ask Composer for the deployed lockfile's advisories, request ten addresses from each site over loopback, and fetch each package source's release file. Where apt has stopped refreshing a source, it asks apt why: apt refreshes that one source in a folder of its own under `/tmp`, which is removed again. Asked as root, it asks root everything first and then gives root up, before Composer or the app runs; each question to root leaves a line in the server's own sudo log. It prints names (sites, units, programs, package sources) and never a secret, an address or a file's contents.
+
 ## Security
 
 Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
