@@ -28,7 +28,7 @@ ss -H -tln 2>/dev/null | awk -v low="$low" -v high="$high" '{
   # The reporter leaves out a port Linux handed a program for talking to itself.
   if (scope == "loopback" && port + 0 >= low + 0 && port + 0 <= high + 0) next
   print port, scope
-}' | sort -n -u | sed 's/^/  /'
+}' | sort -u | sort -k1,1n -k2,2 | sed 's/^/  /'
 ufw="$(grep -m1 -o '^ENABLED=[a-z]*' /etc/ufw/ufw.conf 2>/dev/null | cut -d= -f2)"
 say "  ufw switched on: ${ufw:-not installed}"
 
@@ -54,7 +54,7 @@ for name in nginx 'php-fpm[0-9.]*' mysqld mariadbd postgres redis-server valkey-
     esac
     say "  $kind: process started $(utc "$(ps -o lstart= -p "$id")")"
     if [ -n "${idfile:-}" ] && [ -e "$idfile" ]; then say "      process id file $idfile, written $(written "$idfile")"; else say "      process id file: none"; fi
-    case "$kind" in php-fpm*) say "      oldest worker started $oldest (every worker is newer than its last reload)" ;; esac
+    case "$kind" in php-fpm*) say "      oldest worker started $oldest (its last reload was no later than this)" ;; esac
     say "      program put there $([ -e "$program" ] && utc "@$(stat -L -c %Z "$program")" || echo unknown)"
   done
 done
@@ -71,21 +71,39 @@ say "  restart needed: $([ -e /var/run/reboot-required ] && echo yes || echo no)
 say
 say "== 4. Packages (dpkg and apt)"
 say "  installed: $(dpkg-query -W -f='${db:Status-Abbrev}\n' 2>/dev/null | grep -c '^ii')"
-[ -x /usr/lib/update-notifier/apt-check ] && say "  apt-check (updates;security): $(/usr/lib/update-notifier/apt-check 2>&1)"
+[ -x /usr/lib/update-notifier/apt-check ] && say "  apt-check (updates;security): $(/usr/lib/update-notifier/apt-check 2>&1 | tail -1)"
 upgradable="$(apt list --upgradable 2>/dev/null | grep '/')"
 say "  with a newer version apt would install: $(say "$upgradable" | grep -c '/')"
 say "  by where the newer version is:"
 say "$upgradable" | awk -F'[/ ]' 'NF { print $2 }' | sort | uniq -c | sed 's/^/    /'
-codename="$(. /etc/os-release 2>/dev/null && echo "${VERSION_CODENAME:-}")"
-say "  the ones outside Ubuntu's own archive:"
-say "$upgradable" | awk -F'[/ ]' -v ubuntu="^${codename}(-updates|-security|-backports)?(,|\$)" 'NF && $2 !~ ubuntu' | sed 's/^/    /'
+# What an upgrade would do, as apt works it out without doing it: -s changes nothing and needs no root.
+# Each line becomes name|installed version|new version|where from (the source's own label:release/suite).
+plan="$(apt-get -s dist-upgrade 2>/dev/null | grep '^Inst ' | sed -E 's/^Inst ([^ ]+) (\[([^]]*)\] )?\(([^ ]+) (.*) \[[^]]*\]\).*$/\1|\3|\4|\5/')"
+say "  the ones from a source that isn't Ubuntu's own (by the source's label, not its suite: a PPA's suite is Ubuntu's):"
+say "$plan" | awk -F'|' '$2 != "" && $4 !~ /^Ubuntu:/ { print "    " $1 "  " $2 " -> " $3 "  (" $4 ")" }'
+# SkyLock's count of security updates: installed packages with a newer version in a security suite, the
+# newest of all or not. apt lists every version of a package newest first, the installed one marked "now".
+security="$(apt list --upgradable -a 2>/dev/null | awk -F'[/ ]' '
+  NF == 0 { passed = 0; next }
+  $2 ~ /(^|,)now(,|$)/ { passed = 1; next }
+  !passed && $2 ~ /-security/ { waiting[$1] = 1 }
+  END { for (name in waiting) print name }' | sort)"
+say "  installed packages with a newer version in a security suite (what SkyLock counts): $(say "$security" | grep -c .)"
+say "$security" | sed '/^$/d; s/^/    /'
+# apt-check's count has these too: packages that aren't installed, which an upgrade would bring in.
+arriving="$(say "$plan" | awk -F'|' 'NF && $2 == "" { print $1 "  " $3 "  (" $4 ")" }')"
+say "  packages an upgrade would newly install: $(say "$arriving" | grep -c .), from a security suite: $(say "$arriving" | grep -c -e '-security')"
+say "$arriving" | grep -e '-security' | sed 's/^/    /'
 
 say
-say "== 5. Package sources (apt's lists): address, suite, Origin, Label"
+say "== 5. Package sources (apt's lists): address, suite, Origin, Label, and when the copy this server has was published"
+# A source apt can no longer refresh (a key that ran out, a label it won't take without being asked) keeps an
+# old copy and says nothing: hold the last column against the source itself.
+field() { grep -m1 "^$1: " "$2" | cut -d' ' -f2- | tr -d '\r'; }
 for release in /var/lib/apt/lists/*InRelease /var/lib/apt/lists/*_Release; do
   [ -e "$release" ] || continue
   base="$(basename "$release")"; base="${base%_InRelease}"; base="${base%_Release}"
-  say "  ${base%%_dists_*} | ${base##*_dists_} | $(grep -m1 '^Origin: ' "$release" | cut -c9-) | $(grep -m1 '^Label: ' "$release" | cut -c8-)"
+  say "  ${base%%_dists_*} | ${base##*_dists_} | $(field Origin "$release") | $(field Label "$release") | $(utc "$(field Date "$release")")"
 done
 say "  compressed lists: $(ls /var/lib/apt/lists 2>/dev/null | grep -c -E '_Packages\.(lz4|gz|xz|bz2|zst)$')"
 say "  where each PHP-FPM came from (apt-cache policy):"

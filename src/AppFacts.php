@@ -47,6 +47,14 @@ final class AppFacts
         'tinyfilemanager' => '/^tinyfilemanager\.php$/i',
     ];
 
+    /**
+     * Laravel Cloud's own health check, which it puts at the top of public/
+     * in every app it runs, always under this name ("Laravel Cloud" in
+     * base64). There it isn't something a deploy left behind. Anywhere
+     * else a file by this name is counted like any other.
+     */
+    private const CLOUD_HEALTH_CHECK = 'healthz-TGFyYXZlbCBDbG91ZCAK.php';
+
     /** A database dump or an archive, by how its name ends. */
     private const DUMP = '/\.(sql|dump|bak|tar|tgz|zip|7z|rar)(\.(gz|bz2|xz|zip))?$/i';
 
@@ -116,7 +124,8 @@ final class AppFacts
 
     /**
      * The top of public/ only: whether an environment file or a git folder
-     * is there, how many PHP files besides index.php, which of the tools
+     * is there, how many PHP files besides index.php (and, on Laravel
+     * Cloud, the health check it puts there itself), which of the tools
      * above, and how many database dumps and archives. Null when the folder
      * can't be listed.
      *
@@ -130,12 +139,13 @@ final class AppFacts
         }
 
         $matching = fn (string $pattern): array => array_values(array_filter($names, fn (string $name): bool => preg_match($pattern, $name) === 1));
+        $platforms = Stack::hosting() === 'laravel-cloud' ? [self::CLOUD_HEALTH_CHECK] : [];
         $known = array_keys(array_filter(self::PUBLIC_TOOLS, fn (string $pattern): bool => $matching($pattern) !== []));
 
         return [
             'envFile' => $matching('/^\.env(\.|$)/i') !== [],
             'gitFolder' => in_array('.git', $names, true),
-            'phpFiles' => count(array_filter($matching('/\.php$/i'), fn (string $name): bool => strtolower($name) !== 'index.php')),
+            'phpFiles' => count(array_filter($matching('/\.php$/i'), fn (string $name): bool => strtolower($name) !== 'index.php' && ! in_array($name, $platforms, true))),
             'known' => $known,
             'dumps' => count($matching(self::DUMP)),
         ];

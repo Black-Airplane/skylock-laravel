@@ -43,8 +43,9 @@ final class AptSources
         'nginx' => ['at' => '/^nginx\.org_packages_(?:mainline_)?ubuntu$/', 'origin' => ['nginx']],
         // Ondřej Surý's PHP packages at his own address, where they moved when his PPA was frozen,
         'sury-php' => ['at' => '/^packages\.sury\.org_php$/', 'origin' => ['deb.sury.org']],
-        // and in that PPA, and no other PPA: a PPA's name can be a client's.
-        'ondrej-php' => ['at' => '/^ppa\.launchpad(?:content)?\.net_ondrej_php_ubuntu$/', 'origin' => ['LP-PPA-ondrej-php']],
+        // and in that PPA, on Launchpad or the mirror of it the first real server had (ppa.setup-php.com), and no
+        // other PPA: a PPA's name can be a client's.
+        'ondrej-php' => ['at' => '/^(?:ppa\.launchpad(?:content)?\.net|ppa\.setup-php\.com)_ondrej_php_ubuntu$/', 'origin' => ['LP-PPA-ondrej-php']],
         // apt writes the `_` in NodeSource's own path (node_22.x) as %5f.
         'nodesource' => ['at' => '/^deb\.nodesource\.com_node%5f\d{1,2}\.x$/i', 'origin' => ['. nodistro']],
         'docker' => ['at' => '/^download\.docker\.com_linux_ubuntu$/', 'origin' => ['Docker']],
@@ -52,6 +53,11 @@ final class AptSources
         'mariadb' => [
             'at' => '/^(?:dlm\.mariadb\.com_repo_mariadb-server_[0-9.]{1,8}_repo_ubuntu|(?:mirror|deb|archive)\.mariadb\.org_(?:repo_)?[0-9.]{1,8}_ubuntu)$/',
             'origin' => ['MariaDB'],
+        ],
+        // The two agents DigitalOcean puts on a droplet, for its console and its graphs, each from its own source.
+        'digitalocean' => [
+            'at' => '/^(?:repos-droplet\.digitalocean\.com_apt_droplet-agent|repos\.insights\.digitalocean\.com_apt_do-agent)$/',
+            'origin' => ['. main'],
         ],
     ];
 

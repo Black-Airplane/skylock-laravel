@@ -91,6 +91,21 @@ it('says what’s at the top of public/ that shouldn’t be, as counts and kinds
         ->and(json_encode($public))->not->toContain('sentinel');
 });
 
+it('doesn’t count the health check Laravel Cloud puts in public/ itself, and counts a file by that name anywhere else', function () {
+    file_put_contents("{$this->public}/healthz-TGFyYXZlbCBDbG91ZCAK.php", '');
+
+    // On a server, nothing puts that file there but a person.
+    expect(AppFacts::collect()['public']['phpFiles'])->toBe(1);
+
+    // Laravel Cloud gives every app it runs this log channel, which is how the reporter knows where it is.
+    config(['logging.channels.laravel-cloud-socket' => ['driver' => 'monolog']]);
+    file_put_contents("{$this->public}/sentinel-shell.php", '');
+    file_put_contents("{$this->public}/healthz-sentinel.php", '');
+
+    // Only that one name: the two beside it are still counted.
+    expect(AppFacts::collect()['public'])->toBe(['envFile' => false, 'gitFolder' => false, 'phpFiles' => 2, 'known' => [], 'dumps' => 0]);
+});
+
 it('tells an environment file from a file that only starts like one', function (string $file, bool $found) {
     file_put_contents("{$this->public}/{$file}", '');
 

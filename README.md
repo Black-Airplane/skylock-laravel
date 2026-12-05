@@ -89,7 +89,8 @@ One rule decides what leaves the server: **a name is sent only when it's already
   - Ubuntu's archive, on Canonical's own hosts (a cloud's regional copy included) and the mirrors DigitalOcean, Linode and kernel.org run;
   - Ubuntu Pro;
   - PostgreSQL's (`apt.postgresql.org`), Redis's (`packages.redis.io`), nginx's (`nginx.org`), MySQL's, MariaDB's, Docker's and NodeSource's own;
-  - Ondřej Surý's PHP packages, at his own address (`packages.sury.org/php`) and in the PPA they moved from. No other PPA, because a PPA's name can be a client's.
+  - Ondřej Surý's PHP packages, at his own address (`packages.sury.org/php`) and in the PPA they moved from, on Launchpad or the mirror of it at `ppa.setup-php.com`. No other PPA, because a PPA's name can be a client's;
+  - the two agents DigitalOcean puts on a droplet (`droplet-agent` and `do-agent`), each from DigitalOcean's own source.
 
   Each was checked against the source itself before it was added.
 
@@ -117,6 +118,7 @@ For each named package: its name, version, architecture, the sources that carry 
   - It isn't whether anyone can reach the dashboard. A login in front of it, a firewall or a proxy may still stop them.
   - CI asks the real Telescope, Horizon and Pulse on Laravel 11, 12 and 13, and holds each answer against what a visitor's request gets.
 - **What's at the top of `public/`** besides the app's own files: whether there's an environment file (`.env`, `.env.backup`) or a `.git` folder, how many PHP files besides `index.php`, how many database dumps and archives (by how their names end: `.sql`, `.zip`, `.tar.gz` and the like), and which of four tools by the name each is usually left under: `adminer`, `phpinfo`, `phpmyadmin` and `tinyfilemanager`. Only the top of the folder is listed, no file is opened, and no file's name is sent.
+  - On Laravel Cloud, the health check the platform puts there itself (`healthz-TGFyYXZlbCBDbG91ZCAK.php`, in every app it runs) isn't counted. Anywhere else a file by that name is.
 
 ### Task events
 
