@@ -258,3 +258,14 @@ function ubuntuPatching(): ?array
 {
     return Closure::bind(fn (): ?array => Stack::patching('ubuntu'), null, Stack::class)();
 }
+
+/**
+ * A made-up sign-in token of a kind, by how that kind starts: built when the
+ * test runs, so nothing shaped like a real key is ever written out in this
+ * repository (GuardrailsTest reads for one). It carries the canary word, so
+ * a test can tell that none of it left.
+ */
+function madeUpToken(string $start, int $length = 36): string
+{
+    return $start.substr(str_repeat('sentinelSENTINEL0123456789', 4), 0, $length);
+}

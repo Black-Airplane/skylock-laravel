@@ -150,3 +150,38 @@ it('builds a request in one place, to ask a dashboard’s own check as a visitor
         ->and(array_keys(filesCalling(['check', 'allows', 'forUser'], methods: true)))->toBe(['Dashboards.php'])
         ->and(filesCalling(['actingAs', 'login', 'loginUsingId', 'onceUsingId', 'setUser', 'authenticate'], methods: true))->toBe([]);
 });
+
+it('writes out nothing shaped like a key, in the package, its tests or its docs', function () {
+    // A made-up token written out in a test reads as a leaked key to whatever scans the repository,
+    // SkyLock included: on 2026-12-05 one in SkyLock's own tests opened a finding there within a minute.
+    $shapes = [
+        'a GitHub token' => '/\\bgh[pousr]_[A-Za-z0-9]{36}\\b/',
+        'a fine-grained GitHub token' => '/\\bgithub_pat_[A-Za-z0-9_]{16,}/',
+        'a GitLab token' => '/\\bglpat-[A-Za-z0-9_-]{16,}/',
+        'an AWS access key id' => '/\\b(?:AKIA|ASIA)[A-Z2-7]{16}\\b/',
+        'a private key' => '/-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----/',
+    ];
+
+    $root = dirname(__DIR__);
+    $files = [...(glob($root.'/*.md') ?: []), ...(glob($root.'/.github/workflows/*') ?: [])];
+    foreach (['src', 'tests', 'config'] as $folder) {
+        if (! is_dir($root.'/'.$folder)) {
+            continue;
+        }
+        foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root.'/'.$folder, FilesystemIterator::SKIP_DOTS)) as $file) {
+            $files[] = $file->getPathname();
+        }
+    }
+
+    $found = [];
+    foreach ($files as $file) {
+        foreach ($shapes as $kind => $shape) {
+            if (preg_match($shape, (string) file_get_contents($file)) === 1) {
+                $found[] = substr($file, strlen($root) + 1).': '.$kind;
+            }
+        }
+    }
+
+    expect(count($files))->toBeGreaterThan(40)
+        ->and($found)->toBe([]);
+});
