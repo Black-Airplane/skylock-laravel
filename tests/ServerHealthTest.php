@@ -205,13 +205,15 @@ it('says what kind of token the git remote carries, and never the token', functi
 
     expect($git)->toBe(['remoteToken' => $kind, 'configReadableByAll' => true])
         ->and(json_encode($git))->not->toContain('sentinel');
-})->with([
-    'a personal GitHub token' => ['https://ghp_sentinelSENTINELsentinel0123456789abcd@github.com/sentinel-client/portal.git', 'github-personal'],
-    'a fine-grained one' => ['https://sentinel-person:github_pat_11SENTINEL0sentinel@github.com/sentinel-client/portal.git', 'github-personal'],
-    'a GitHub sign-in token' => ['https://sentinel-person:gho_sentinelSENTINELsentinel0123456789abcd@github.com/sentinel-client/portal.git', 'github-oauth'],
-    'a GitHub App’s, as a deploy tool writes it' => ['https://x-access-token:ghs_sentinelSENTINELsentinel0123456789abcd@github.com/sentinel-client/portal.git', 'github-app'],
-    'a GitHub App’s for one person, written before the colon' => ['https://ghu_sentinelSENTINELsentinel0123456789abcd:x-oauth-basic@github.com/sentinel-client/portal.git', 'github-app-user'],
-    'a GitLab token' => ['https://oauth2:glpat-sentinelSENTINEL01234@gitlab.com/sentinel-client/portal.git', 'gitlab-personal'],
+})->with(fn (): array => [
+    // Each token is made up when the test runs (madeUpToken): one written out here would look like a real key
+    // to anything that scans this repository.
+    'a personal GitHub token' => ['https://'.madeUpToken('ghp_').'@github.com/sentinel-client/portal.git', 'github-personal'],
+    'a fine-grained one' => ['https://sentinel-person:'.madeUpToken('github_pat_', 40).'@github.com/sentinel-client/portal.git', 'github-personal'],
+    'a GitHub sign-in token' => ['https://sentinel-person:'.madeUpToken('gho_').'@github.com/sentinel-client/portal.git', 'github-oauth'],
+    'a GitHub App’s, as a deploy tool writes it' => ['https://x-access-token:'.madeUpToken('ghs_').'@github.com/sentinel-client/portal.git', 'github-app'],
+    'a GitHub App’s for one person, written before the colon' => ['https://'.madeUpToken('ghu_').':x-oauth-basic@github.com/sentinel-client/portal.git', 'github-app-user'],
+    'a GitLab token' => ['https://oauth2:'.madeUpToken('glpat-', 20).'@gitlab.com/sentinel-client/portal.git', 'gitlab-personal'],
     'a password, or a token of a kind it doesn’t know' => ['https://sentinel-person:sentinel-password@git.sentinel-client.example/portal.git', 'other'],
     'only who signs in' => ['https://sentinel-person@bitbucket.org/sentinel-client/portal.git', 'none'],
     'no sign-in at all' => ['https://github.com/sentinel-client/portal.git', 'none'],
@@ -219,7 +221,7 @@ it('says what kind of token the git remote carries, and never the token', functi
 ]);
 
 it('says whether every account on the server can read the file the remote is in', function () {
-    gitRemote('https://x-access-token:gho_sentinelSENTINELsentinel0123456789abcd@github.com/sentinel-client/portal.git', 0600);
+    gitRemote('https://x-access-token:'.madeUpToken('gho_').'@github.com/sentinel-client/portal.git', 0600);
 
     expect(gitFacts())->toBe(['remoteToken' => 'github-oauth', 'configReadableByAll' => false]);
 
