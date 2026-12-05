@@ -3,7 +3,6 @@
 use BlackAirplane\SkyLockReporter\Listening;
 use BlackAirplane\SkyLockReporter\Processes;
 use BlackAirplane\SkyLockReporter\ServerFiles;
-use BlackAirplane\SkyLockReporter\Stack;
 
 /*
  * What 0.7 reads about the server itself: the ports it listens on, which of
@@ -23,19 +22,6 @@ afterEach(function () {
     ServerFiles::$root = '';
     exec('rm -rf '.escapeshellarg($this->root));
 });
-
-/**
- * One of Stack's own readers, called directly so it runs on any system.
- */
-function stackReads(string $fact): mixed
-{
-    return Closure::bind(fn (): mixed => Stack::{$fact}(), null, Stack::class)();
-}
-
-function isoTime(int $at): string
-{
-    return gmdate('Y-m-d\TH:i:s\Z', $at);
-}
 
 it('says which ports the server listens on and where each is bound, never an address', function () {
     tcpSockets([

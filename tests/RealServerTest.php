@@ -7,6 +7,8 @@ use BlackAirplane\SkyLockReporter\Packages;
 use BlackAirplane\SkyLockReporter\Processes;
 use BlackAirplane\SkyLockReporter\ServerFiles;
 use BlackAirplane\SkyLockReporter\Stack;
+use BlackAirplane\SkyLockReporter\Workers;
+use Illuminate\Support\Facades\DB;
 
 /*
  * On a real Ubuntu server, held against apt itself: the security updates the
@@ -25,6 +27,7 @@ beforeEach(function () {
 
 afterEach(function () {
     ServerFiles::$root = '';
+    Workers::$app = null;
 });
 
 /**
@@ -515,7 +518,7 @@ it('says the days apt refreshed its lists and automatic updates ran, as the stam
     $patching = realPatching();
     fwrite(STDERR, "\nPatching: ".json_encode(array_diff_key($patching, ['kernel' => 0]))."\n");
 
-    foreach (['listsRefreshedOn' => 'update-success-stamp', 'autoUpdatesRanOn' => 'unattended-upgrades-stamp', 'autoUpdatesSucceededOn' => 'upgrade-stamp'] as $fact => $stamp) {
+    foreach (['listsRefreshedOn' => 'update-success-stamp', 'autoUpdatesRanOn' => 'unattended-upgrades-stamp', 'autoUpdatesSucceededOn' => 'upgrade-stamp', 'listsRefreshedCleanlyOn' => 'update-stamp'] as $fact => $stamp) {
         $file = "/var/lib/apt/periodic/{$stamp}";
 
         expect($patching[$fact])->toBe(is_file($file) ? serverSays('date -u -r '.escapeshellarg($file).' +%F') : null, $fact);
@@ -552,6 +555,150 @@ it('counts the programs in /usr/local that dpkg says no package owns', function 
     fwrite(STDERR, "\nInstalled by hand: {$counted}\n");
 
     expect($counted)->toBe($dpkg);
+});
+
+it('says automatic updates are on or off as apt itself reads its settings, whichever file says so', function () {
+    $apt = fn (): bool => preg_match('/^APT::Periodic::Unattended-Upgrade "([^"]*)";$/m', serverSays('apt-config dump'), $set) === 1 && ! in_array($set[1], ['', '0'], true);
+
+    expect(realPatching()['autoUpdates'])->toBe($apt());
+
+    // A file apt reads after Ubuntu's own (20auto-upgrades), written each way apt allows.
+    $file = '/etc/apt/apt.conf.d/99zz-skylock-real-server';
+    try {
+        foreach ([
+            "APT::Periodic::Unattended-Upgrade \"0\";\n" => false,
+            "// Off, and on again.\nAPT {\n  Periodic {\n    Unattended-Upgrade \"1\"; /* nightly */\n  };\n};\n" => true,
+            "APT::Periodic { Unattended-Upgrade \"0\"; };\n" => false,
+        ] as $settings => $on) {
+            serverSays('printf %s '.escapeshellarg($settings).' | sudo tee '.$file.' > /dev/null');
+
+            expect($apt())->toBe($on, $settings)
+                ->and(realPatching()['autoUpdates'])->toBe($on, $settings);
+        }
+    } finally {
+        serverSays('sudo rm -f '.$file);
+    }
+});
+
+it('counts the packages dpkg left half installed, as dpkg’s own list of states does', function () {
+    // dpkg's three letters for a package: what's wanted, where it got to, and whether it must be installed again.
+    $dpkg = fn (): int => (int) serverSays("dpkg-query -W -f='\${db:Status-Abbrev}\\n' | grep -cE '^.[HUFWt]|^..R' || true");
+
+    expect(realPatching()['halfInstalled'])->toBe($dpkg());
+
+    // A package unpacked and not set up, which is where an upgrade that was cut short leaves one.
+    $folder = sys_get_temp_dir().'/skylock-half-'.bin2hex(random_bytes(4));
+    mkdir($folder);
+    try {
+        serverSays('cd '.escapeshellarg($folder).' && apt-get download -qq hello && sudo dpkg --unpack hello_*.deb');
+
+        expect($dpkg())->toBeGreaterThan(0)
+            ->and(realPatching()['halfInstalled'])->toBe($dpkg());
+    } finally {
+        exec('sudo dpkg --purge hello 2>&1; rm -rf '.escapeshellarg($folder));
+    }
+
+    expect(realPatching()['halfInstalled'])->toBe($dpkg());
+});
+
+it('rests on apt putting every source’s release file in its lists again on each refresh, changed or not', function () {
+    ServerFiles::$root = '';
+    $placed = function (): array {
+        clearstatcache();
+        $files = [];
+        foreach (glob('/var/lib/apt/lists/*Release') ?: [] as $file) {
+            $files[basename($file)] = (int) filectime($file);
+        }
+
+        return $files;
+    };
+
+    $before = $placed();
+    sleep(2);
+    serverSays('sudo apt-get update -qq');
+    $after = $placed();
+    fwrite(STDERR, "\nRelease files: ".count($after)."\n");
+
+    // A source whose file stays as it was would read as one apt couldn't refresh, a day on.
+    expect(count($before))->toBeGreaterThan(4)
+        ->and(array_keys($after))->toEqualCanonicalizing(array_keys($before));
+    foreach ($after as $file => $at) {
+        expect($at)->toBeGreaterThan($before[$file], $file);
+    }
+
+    // And refreshed together, none is behind the rest.
+    expect(AptSources::notRefreshed())->toBe(['named' => [], 'unnamed' => 0]);
+});
+
+it('says how much memory the server has and how often it ran out, as the kernel does', function () {
+    ServerFiles::$root = '';
+    $memory = Closure::bind(fn (): ?array => Stack::memory(), null, Stack::class)();
+    fwrite(STDERR, "\nMemory: ".json_encode($memory)."\n");
+
+    expect($memory)->toBe([
+        'totalMb' => intdiv((int) serverSays("awk '/^MemTotal:/ { print \$2 }' /proc/meminfo"), 1024),
+        'swapMb' => intdiv((int) serverSays("awk '/^SwapTotal:/ { print \$2 }' /proc/meminfo"), 1024),
+        'oomKills' => (int) serverSays("awk '\$1 == \"oom_kill\" { print \$2 }' /proc/vmstat"),
+        'bootedOn' => serverSays('date -u -d "$(uptime -s)" +%F'),
+    ])->and($memory['totalMb'])->toBeGreaterThan(1000);
+});
+
+it('finds a real worker by the folder it runs in and the word after artisan, started when ps says', function () {
+    ServerFiles::$root = '';
+    $app = sys_get_temp_dir().'/skylock-real-app-'.bin2hex(random_bytes(4));
+    mkdir("{$app}/.git/logs", recursive: true);
+    file_put_contents("{$app}/artisan", "<?php sleep(120);\n");
+    Workers::$app = $app;
+    $start = fn (string $command): int => (int) serverSays('cd '.escapeshellarg($app).' && (nohup php artisan '.$command.' > /dev/null 2>&1 & echo $!)');
+
+    $ids = [];
+    try {
+        $ids[] = $start('queue:work redis --queue=sentinel-queue --sleep=3');
+        // A command that ends is nobody's worker, whatever it's given.
+        $ids[] = $start('sentinel:import --secret=sentinel-argument');
+        sleep(2);
+        // The checkout moves: a deploy, with one worker left running from before it.
+        file_put_contents("{$app}/.git/logs/HEAD", "0000 1111 pull: Fast-forward\n");
+        sleep(2);
+        $ids[] = $start('queue:work redis');
+        $ids[] = $start('horizon');
+        usleep(500_000);
+
+        $workers = Workers::running();
+        fwrite(STDERR, "\nWorkers: ".json_encode($workers)."\n");
+
+        expect($workers['deployedAt'])->toBe(gmdate('Y-m-d\TH:i:s\Z', (int) filemtime("{$app}/.git/logs/HEAD")))
+            ->and($workers['running'])->toHaveCount(2)
+            ->and($workers['running'][0])->toMatchArray(['kind' => 'queue:work', 'count' => 2, 'stale' => 1])
+            ->and($workers['running'][1])->toMatchArray(['kind' => 'horizon', 'count' => 1, 'stale' => 0])
+            ->and(abs(strtotime($workers['running'][0]['oldestStartedAt']) - (int) serverSays('date -d "$(ps -o lstart= -p '.$ids[0].')" +%s')))->toBeLessThanOrEqual(2)
+            ->and(json_encode($workers))->not->toContain('sentinel');
+    } finally {
+        foreach ($ids as $id) {
+            exec('kill '.$id.' 2>/dev/null');
+        }
+        exec('rm -rf '.escapeshellarg($app));
+    }
+});
+
+it('tells a superuser from an account of the app’s own, on a real database', function (string $product, array $connection, bool $superuser) {
+    config(['database.connections.real' => $connection]);
+    DB::purge('real');
+
+    $answer = Closure::bind(fn (): ?bool => Stack::superuser(DB::connection('real'), $product), null, Stack::class)();
+
+    expect($answer)->toBe($superuser);
+})->with(function () {
+    // The accounts CI makes for this (see the workflow): one as Forge gives an app, one as an app should have.
+    $postgres = fn (string $user): array => ['driver' => 'pgsql', 'host' => '127.0.0.1', 'port' => 5432, 'database' => 'postgres', 'username' => $user, 'password' => 'real-server-only', 'charset' => 'utf8', 'prefix' => '', 'search_path' => 'public', 'sslmode' => 'prefer'];
+    $mysql = fn (string $user): array => ['driver' => 'mysql', 'host' => 'localhost', 'unix_socket' => '/var/run/mysqld/mysqld.sock', 'database' => 'skylock_real_app', 'username' => $user, 'password' => 'real-server-only', 'charset' => 'utf8mb4', 'collation' => 'utf8mb4_unicode_ci', 'prefix' => '', 'strict' => true];
+
+    return [
+        'PostgreSQL, the server’s superuser' => ['postgresql', $postgres('skylock_real_super'), true],
+        'PostgreSQL, an account of its own' => ['postgresql', $postgres('skylock_real_app'), false],
+        'MySQL, every right on the server' => ['mysql', $mysql('skylock_real_super'), true],
+        'MySQL, every right on its own database only' => ['mysql', $mysql('skylock_real_app'), false],
+    ];
 });
 
 it('reads the whole server in a moment, into a report well under SkyLock’s limit', function () {

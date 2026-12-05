@@ -65,6 +65,15 @@ final class AptSources
     private const WORD = '/^[a-z0-9][a-z0-9.+-]{0,39}$/i';
 
     /**
+     * A source apt last refreshed this long before the newest was left
+     * behind. A refresh takes minutes, and the nightly one runs every day.
+     */
+    private const LEFT_BEHIND_SECONDS = 86400;
+
+    /** No server has more sources than this to name. */
+    private const MOST_NAMED = 20;
+
+    /**
      * What a list's file name says of where it's from: the source's host
      * and path, its suite and its component. Null for a name that isn't a
      * package list in apt's usual layout, which no source above uses.
@@ -79,6 +88,54 @@ final class AptSources
         }
 
         return ['at' => $parts[1], 'suite' => $parts[2], 'component' => $parts[3]];
+    }
+
+    /**
+     * The sources apt didn't refresh when it last refreshed the others, by
+     * each one's release file (the copy apt keeps beside its lists). apt
+     * puts every source's file there again on each refresh, changed or not,
+     * so one left a day behind the newest is one it couldn't refresh: the
+     * source renamed itself, its key ran out, or it's gone. The server then
+     * hears of nothing new from it, and nothing else says so: apt's own
+     * "refreshed" stamp is touched when any source answers.
+     *
+     * A public source is named, with the day it was last refreshed. Any
+     * other is counted. Null when there are no release files to see.
+     *
+     * @return array{named: list<array{id: string, suite: string, since: string}>, unnamed: int}|null
+     */
+    public static function notRefreshed(): ?array
+    {
+        /** @var array<string, int> $refreshed when each source's release file was last put there, by where it's from */
+        $refreshed = [];
+        foreach (ServerFiles::matching(self::LISTS.'/*Release') ?? [] as $path) {
+            $placed = ServerFiles::placedAtPath($path);
+            if ($placed !== null && preg_match('/^(.+)_(?:In)?Release$/', basename($path), $from) === 1) {
+                $refreshed[$from[1]] = max($refreshed[$from[1]] ?? 0, $placed);
+            }
+        }
+        if ($refreshed === []) {
+            return null;
+        }
+
+        $newest = max($refreshed);
+        $named = [];
+        $unnamed = 0;
+        foreach ($refreshed as $from => $placed) {
+            if ($placed >= $newest - self::LEFT_BEHIND_SECONDS) {
+                continue;
+            }
+
+            $id = preg_match('/^(.+)_dists_([^_]+)$/', $from, $parts) === 1 && preg_match(self::WORD, $parts[2]) === 1 ? self::id($parts[1], $parts[2]) : null;
+            if ($id === null || count($named) >= self::MOST_NAMED) {
+                $unnamed++;
+            } else {
+                $named[] = ['id' => $id, 'suite' => $parts[2], 'since' => gmdate('Y-m-d', $placed)];
+            }
+        }
+        usort($named, fn (array $a, array $b): int => [$a['id'], $a['suite']] <=> [$b['id'], $b['suite']]);
+
+        return ['named' => $named, 'unnamed' => $unnamed];
     }
 
     /**

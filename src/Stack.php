@@ -2,6 +2,7 @@
 
 namespace BlackAirplane\SkyLockReporter;
 
+use Illuminate\Database\ConnectionInterface;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Redis;
 use Throwable;
@@ -15,11 +16,17 @@ use Throwable;
  * is configured. From 0.7, on a server: the ports it listens on, which of a
  * fixed list of programs are running and since when, whether ufw is on and
  * how many programs were installed by hand. And everywhere, what a deploy
- * left in the app that production doesn't need (see AppFacts).
+ * left in the app that production doesn't need (see AppFacts). From 0.8:
+ * whether apt could refresh every source and whether dpkg left a package
+ * half installed, the server's memory and how often it ran out, this app's
+ * workers and whether a deploy left any running old code, whether the app
+ * signs in to its database as a superuser, and how many failed jobs it keeps.
  *
  * It only reads plain files (through ServerFiles, the one class that reads
  * the server's) and asks PHP and the app's own connections; it never runs a
- * command. It sends names from fixed lists, versions, counts
+ * command. Of the database it asks two more things from 0.8, each one
+ * read-only select: what the app's own account may do, and how many rows
+ * the failed jobs table holds. It never reads a job. It sends names from fixed lists, versions, counts
  * and booleans: never a hostname, an address, a connection name or an
  * environment value. Where a database lives is worked out here, from its
  * host, into a name from a fixed list; the host never leaves the app.
@@ -82,6 +89,9 @@ final class Stack
     private const BY_HAND = ['/usr/local/bin', '/usr/local/sbin'];
 
     private const OWNED_FILES = '/var/lib/dpkg/info/*.list';
+
+    /** Where dpkg says a package got to, when it stopped partway through installing it. */
+    private const HALF_INSTALLED = ['half-installed', 'unpacked', 'half-configured', 'triggers-awaited', 'triggers-pending'];
 
     /** Where nginx writes its process id when it starts, and its program: every packager's nginx uses these. */
     private const NGINX_PID = '/run/nginx.pid';
@@ -147,9 +157,16 @@ final class Stack
                 'ufw' => self::attempt(self::ufw(...)),
                 'processes' => self::attempt(Processes::running(...)),
                 'handInstalledPrograms' => self::attempt(self::handInstalled(...)),
+                // From 0.8.
+                'memory' => self::attempt(self::memory(...)),
             ] : null,
-            // And what a deploy left in this app that production doesn't need.
-            'app' => self::attempt(AppFacts::collect(...)),
+            // And what a deploy left in this app that production doesn't need. From 0.8, on a server, which of
+            // its workers are running; and everywhere, how many failed jobs it keeps.
+            'app' => self::attempt(fn (): array => [
+                ...AppFacts::collect(),
+                'workers' => $server ? self::attempt(Workers::running(...)) : null,
+                'failedJobs' => self::attempt(self::failedJobs(...)),
+            ]),
         ];
     }
 
@@ -228,7 +245,15 @@ final class Stack
      * installed packages are held back from updates. Days, not times: a
      * time would change what's sent several times a day.
      *
-     * @return array{securityUpdates: int|null, restartPending: bool|null, restartPendingSince: string|null, restartForKernel: bool|null, kernel: array{version: string, flavour: string}|null, autoUpdates: bool, extendedSupport: bool, listsRefreshedOn: string|null, autoUpdatesRanOn: string|null, autoUpdatesSucceededOn: string|null, held: int|null}|null
+     * From 0.8, whether automatic updates are switched on is read from all
+     * of apt's settings, as apt reads them, not one file. And what stops
+     * them quietly: the day apt's own refresh last ended with no error
+     * (`listsRefreshedOn` only says some source answered), the sources it
+     * left behind when it last refreshed the rest, and how many packages
+     * dpkg left half installed, which makes the nightly job give up before
+     * it starts.
+     *
+     * @return array{securityUpdates: int|null, restartPending: bool|null, restartPendingSince: string|null, restartForKernel: bool|null, kernel: array{version: string, flavour: string}|null, autoUpdates: bool, extendedSupport: bool, listsRefreshedOn: string|null, autoUpdatesRanOn: string|null, autoUpdatesSucceededOn: string|null, held: int|null, listsRefreshedCleanlyOn: string|null, sourcesNotRefreshed: array{named: list<array{id: string, suite: string, since: string}>, unnamed: int}|null, halfInstalled: int|null}|null
      */
     private static function patching(?string $id): ?array
     {
@@ -247,11 +272,13 @@ final class Stack
             $security = self::attempt(self::securityUpdates(...)) ?? $security;
         }
 
+        $states = self::attempt(self::packageStates(...));
+
         return [
             'securityUpdates' => $security,
             ...self::restart(),
             'kernel' => $id === 'ubuntu' ? self::kernel() : null,
-            'autoUpdates' => preg_match('/APT::Periodic::Unattended-Upgrade\s+"1"/', (string) ServerFiles::read('/etc/apt/apt.conf.d/20auto-upgrades')) === 1,
+            'autoUpdates' => self::attempt(AptSettings::automaticUpdates(...)) ?? false,
             'extendedSupport' => ServerFiles::exists('/etc/apt/sources.list.d/ubuntu-esm-infra.sources') || ServerFiles::exists('/etc/apt/sources.list.d/ubuntu-esm-infra.list'),
             // apt touches this after every `apt update` that worked.
             'listsRefreshedOn' => self::day(self::APT_STAMPS.'/update-success-stamp'),
@@ -259,7 +286,12 @@ final class Stack
             'autoUpdatesRanOn' => self::day(self::APT_STAMPS.'/unattended-upgrades-stamp'),
             // And the daily job touches this only when that run reported no error.
             'autoUpdatesSucceededOn' => self::day(self::APT_STAMPS.'/upgrade-stamp'),
-            'held' => self::attempt(self::held(...)),
+            'held' => $states['held'] ?? null,
+            // From 0.8. apt touches this only when every source answered,
+            'listsRefreshedCleanlyOn' => self::day(self::APT_STAMPS.'/update-stamp'),
+            // and these are the ones that didn't.
+            'sourcesNotRefreshed' => self::attempt(AptSources::notRefreshed(...)),
+            'halfInstalled' => $states['halfInstalled'] ?? null,
         ];
     }
 
@@ -275,20 +307,57 @@ final class Stack
 
     /**
      * How many installed packages are held back from updates (`apt-mark
-     * hold`), from dpkg's own list. Only the count leaves the server. Null
-     * when the list can't be read whole.
+     * hold`), and how many dpkg left partway through installing (unpacked
+     * and not set up, or to be installed again), from dpkg's own list. An
+     * upgrade that was cut short leaves these, and apt then refuses every
+     * other install until someone finishes it. Only the counts leave the
+     * server. Null when the list can't be read whole.
+     *
+     * @return array{held: int, halfInstalled: int}|null
      */
-    private static function held(): ?int
+    private static function packageStates(): ?array
     {
         $held = 0;
-        $whole = ServerFiles::eachEntry(ServerFiles::path(self::PACKAGES), function (array $entry) use (&$held): void {
+        $half = 0;
+        $whole = ServerFiles::eachEntry(ServerFiles::path(self::PACKAGES), function (array $entry) use (&$held, &$half): void {
+            $status = $entry['Status'] ?? '';
             // Held and removed with its config left behind isn't installed, so there's nothing to hold back.
-            if (($entry['Status'] ?? '') === 'hold ok installed') {
+            if ($status === 'hold ok installed') {
                 $held++;
+            }
+            // "install reinst-required half-installed": what's wanted, whether it must be installed again, and where it got to.
+            $words = explode(' ', $status);
+            if (($words[1] ?? '') === 'reinst-required' || in_array($words[2] ?? '', self::HALF_INSTALLED, true)) {
+                $half++;
             }
         });
 
-        return $whole ? $held : null;
+        return $whole ? ['held' => $held, 'halfInstalled' => $half] : null;
+    }
+
+    /**
+     * How much memory and swap the server has, how many times its kernel
+     * has killed a process for want of memory since it started, and the day
+     * that was. How much is free this minute isn't sent: it would change
+     * what's sent every time, and one reading an hour says little.
+     *
+     * @return array{totalMb: int, swapMb: int|null, oomKills: int|null, bootedOn: string|null}|null
+     */
+    private static function memory(): ?array
+    {
+        $memory = (string) ServerFiles::read('/proc/meminfo');
+        if (preg_match('/^MemTotal:\s+(\d+) kB$/m', $memory, $total) !== 1) {
+            return null;
+        }
+
+        $booted = Processes::bootedAt();
+
+        return [
+            'totalMb' => intdiv((int) $total[1], 1024),
+            'swapMb' => preg_match('/^SwapTotal:\s+(\d+) kB$/m', $memory, $swap) === 1 ? intdiv((int) $swap[1], 1024) : null,
+            'oomKills' => preg_match('/^oom_kill (\d+)$/m', (string) ServerFiles::read('/proc/vmstat'), $kills) === 1 ? (int) $kills[1] : null,
+            'bootedOn' => $booted === null ? null : gmdate('Y-m-d', $booted),
+        ];
     }
 
     /**
@@ -504,7 +573,10 @@ final class Stack
      * `debian`: PostgreSQL says "17.6 (Ubuntu 17.6-1.pgdg24.04+1)"); and where
      * it lives, from its host, as a provider from a fixed list.
      *
-     * @return array{product: string, version: string, build: string|null, provider: string}|null
+     * From 0.8, whether the app's own account is a superuser there, which
+     * turns one flaw in the app into the whole database server (see superuser()).
+     *
+     * @return array{product: string, version: string, build: string|null, provider: string, superuser: bool|null}|null
      */
     private static function database(): ?array
     {
@@ -530,6 +602,55 @@ final class Stack
             'version' => $match[1],
             'build' => self::build($raw),
             'provider' => $product === 'sqlite' ? 'local' : self::provider($config['host'] ?? null, $config['url'] ?? null, $config['unix_socket'] ?? null),
+            'superuser' => self::attempt(fn (): ?bool => self::superuser($connection, $product)),
+        ];
+    }
+
+    /**
+     * Whether the account the app signs in to its database with can do
+     * anything on that server: PostgreSQL's superuser, or on MySQL and
+     * MariaDB an account that may reconfigure the server or make accounts.
+     * One read-only select about the app's own account, answered yes or no.
+     * Null for any other database, or when it couldn't ask.
+     */
+    private static function superuser(ConnectionInterface $connection, string $product): ?bool
+    {
+        $answer = match ($product) {
+            'postgresql' => $connection->selectOne('select case when rolsuper then 1 else 0 end as answer from pg_roles where rolname = current_user'),
+            'mysql', 'mariadb' => $connection->selectOne("select count(*) as answer from information_schema.user_privileges where replace(grantee, '''', '') = current_user() and privilege_type in ('SUPER', 'CREATE USER')"),
+            default => null,
+        };
+
+        return is_object($answer) && is_numeric($answer->answer ?? null) ? (int) $answer->answer > 0 : null;
+    }
+
+    /**
+     * How many failed jobs the app keeps, and the day of the oldest: one
+     * read-only select of a count and a date from its failed jobs table. A
+     * queue that fails quietly shows nowhere else. It never reads a job:
+     * not its name, what it carried, or why it failed. Null when failed
+     * jobs aren't kept in a database table, or it couldn't ask.
+     *
+     * @return array{count: int, oldestOn: string|null}|null
+     */
+    private static function failedJobs(): ?array
+    {
+        $kept = (array) config('queue.failed');
+        $table = $kept['table'] ?? null;
+        // As Laravel reads it: no driver named and a table means the database.
+        $driver = array_key_exists('driver', $kept) ? $kept['driver'] : 'database';
+        if (! in_array($driver, ['database', 'database-uuids'], true) || ! is_string($table) || $table === '') {
+            return null;
+        }
+
+        $failed = DB::connection($kept['database'] ?? null)->table($table)->selectRaw('count(*) as failed, min(failed_at) as oldest')->first();
+        if (! is_object($failed) || ! is_numeric($failed->failed ?? null)) {
+            return null;
+        }
+
+        return [
+            'count' => (int) $failed->failed,
+            'oldestOn' => preg_match('/^\d{4}-\d{2}-\d{2}/', (string) ($failed->oldest ?? ''), $day) === 1 ? $day[0] : null,
         ];
     }
 
