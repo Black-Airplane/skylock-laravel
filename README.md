@@ -211,7 +211,7 @@ ssh forge@<server> 'bash -s' < tests/RealServer/server-unasked.sh              #
 ssh -t forge@<server> "$(cat tests/RealServer/server-unasked.sh)"              # sudo asks for its password, and root's answers are added
 ```
 
-It writes nothing. It does boot each Laravel app once and run a few selects, ask Composer for the deployed lockfile's advisories, request ten addresses from each site over loopback, and fetch each package source's release file. It prints names (sites, units, programs, package sources) and never a secret, an address or a file's contents.
+It writes nothing. It does boot each Laravel app once and run a few selects, ask Composer for the deployed lockfile's advisories, request ten addresses from each site over loopback, and fetch each package source's release file. Asked as root, each question leaves a line in the server's own sudo log. It prints names (sites, units, programs, package sources) and never a secret, an address or a file's contents.
 
 ## Security
 

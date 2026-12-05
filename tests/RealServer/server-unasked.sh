@@ -20,6 +20,7 @@
 #   - requests ten addresses from each site, over loopback;
 #   - asks sshd, Redis and memcached one question each, over loopback;
 #   - fetches each package source's release file.
+# Asked as root, each question leaves a line in the server's own sudo log.
 #
 # It prints names (sites, units, programs, package sources) and never a
 # secret, an address, a person's name or a file's contents. Read it before
@@ -30,7 +31,11 @@ export LC_ALL=C
 me="$(id -un)"
 now="$(date +%s)"
 say() { printf '%s\n' "$*"; }
-fact() { printf '  %s: %s  [%s]\n' "$2" "$3" "$1"; }
+# An answer root gave counts only while sudo still answers: once it stops, an empty answer would read as "none".
+fact() {
+  if [ "$1" = root ] && ! sudo -n true 2>/dev/null; then printf '  %s: sudo stopped answering, so this is not known\n' "$2"; return; fi
+  printf '  %s: %s  [%s]\n' "$2" "$3" "$1"
+}
 hidden() { printf '  %s: only root can say\n' "$1"; }
 yn() { if "$@" >/dev/null 2>&1; then echo yes; else echo no; fi; }
 day() { date -u -d "@$1" '+%Y-%m-%d' 2>/dev/null || echo unknown; }
@@ -214,7 +219,7 @@ fact file "accounts with a shell" "$(awk -F: '$7 !~ /(nologin|false|sync|shutdow
 fact file "accounts in the sudo group" "$(awk -F: '$1 == "sudo" { print ($4 == "" ? 0 : split($4, members, ",")) }' /etc/group)"
 if [ "$ROOT" = yes ]; then fact root "sudo rules that ask for no password" "$(asroot grep -rh NOPASSWD /etc/sudoers /etc/sudoers.d | grep -cv '^[[:space:]]*#')"; else hidden "sudo rules that ask for no password"; fi
 if [ -d /etc/fail2ban ]; then
-  fact file "fail2ban" "installed, $(pgrep -x fail2ban-server >/dev/null 2>&1 && echo running || echo 'not running')"
+  fact file "fail2ban" "installed, $(pgrep -x fail2ban-server >/dev/null 2>&1 && echo running || echo 'not running'); set to start with the server: $(yn test -e /etc/systemd/system/multi-user.target.wants/fail2ban.service)"
   if [ "$ROOT" = yes ]; then
     jails="$(asroot fail2ban-client status | sed -n 's/.*Jail list:[[:space:]]*//p')"
     fact root "fail2ban's jails" "${jails:-none}"
@@ -385,7 +390,7 @@ for program in /usr/sbin/php-fpm[0-9]*; do
   [ -x "$program" ] || continue
   version="${program##*/php-fpm}"
   web="$("$program" -i 2>/dev/null)"; cli="$("php$version" -i 2>/dev/null)"
-  say "  -- PHP $version (serving now: $(yn pgrep -f "php-fpm: master process .*/$version/"))"
+  say "  -- PHP $version (serving now: $(yn pgrep -f "php-fpm: master process .*/$version/"); sites that use it: $(for site in "${SITES[@]:0:15}"; do nginx_reads "${site##*|}" | grep -q "php$version-fpm\.sock" && echo x; done | wc -l))"
   ini() { awk -F ' => ' -v key="$2" '$1 == key { print $2; exit }' <<<"$1" | case "$2" in
     disable_functions) awk '{ print ($0 == "no value" || $0 == "" ? "none" : split($0, list, ",") " functions") }' ;;
     open_basedir|error_log) awk '{ print ($0 == "no value" || $0 == "" ? "not set" : "set") }' ;;
@@ -409,7 +414,7 @@ done
 
 say
 say "== 7. Each Laravel app, asked on the server (SkyLock today: versions, debug, the checks in the minute report, the deployed commit)"
-mine="$(ps -u "$me" -o pid=,etimes=,args= 2>/dev/null)"
+mine="$(ps -u "$me" -o pid=,etimes=,args= 2>/dev/null)"; listed="$(date +%s)"
 # Two sites can serve one app (Forge gives a site an address of its own beside the real one): it's asked once.
 APPS=()
 for site in "${SITES[@]:0:15}"; do
@@ -452,7 +457,8 @@ for app in "${APPS[@]}"; do
       case "$secret" in
         ghs_*) kind="a GitHub App's token, which lasts an hour" ;;
         ghp_*|github_pat_*) kind="a personal GitHub token, which lasts until it's revoked" ;;
-        gho_*|ghu_*) kind="a GitHub sign-in token" ;;
+        gho_*) kind="a GitHub sign-in token, which lasts until it's revoked and usually opens every repository its owner can" ;;
+        ghu_*) kind="a GitHub App's token for one person, which lasts eight hours" ;;
         glpat-*) kind="a GitLab personal token" ;;
         *) kind="of a kind this doesn't know" ;;
       esac
@@ -481,14 +487,22 @@ for app in "${APPS[@]}"; do
   grep -lF "$base" /etc/supervisor/conf.d/*.conf 2>/dev/null | xargs -r grep -l 'schedule:work' >/dev/null 2>&1 && found+="supervisor, "
   if [ -n "$found" ]; then fact tool "what runs its scheduler" "${found%, }"; else fact tool "what runs its scheduler" "nothing this user can see$([ "$ROOT" = yes ] || echo " (root's crontab is where it hasn't looked)")"; fi
   # Workers: this user's long-running artisan commands whose working folder is this app, or an older deploy of it. A word from a fixed list, never the command.
-  deployed="$( { [ -L "$shown" ] && stat -c %Y "$shown"; } || changed "$dir/.git/logs/HEAD" || echo 0)"
+  # Where each deploy has a folder of its own, the folder a worker runs in says which deploy it is. Elsewhere, when it started does.
+  deployed="$(changed "$dir/.git/logs/HEAD" || echo 0)"
   workers="$(say "$mine" | awk -v runners="$RUNNERS" '$0 ~ ("artisan[[:space:]]+(" runners ")") { kind = $0; sub(/.*artisan[[:space:]]+/, "", kind); sub(/[[:space:]].*/, "", kind); print $1, $2, kind }' | while read -r id up kind; do
-    case "$(readlink "/proc/$id/cwd" 2>/dev/null)" in
-      ("$dir"|"$dir"/*) say "$kind $up $([ "$deployed" -gt 0 ] && [ $(( now - up )) -lt "$deployed" ] && echo old || echo new)" ;;
-      ("$base"|"$base"/*) say "$kind $up $([ "$base" != "$shown" ] && echo old || echo new)" ;;
+    at="$(readlink "/proc/$id/cwd" 2>/dev/null)"; gone=here; case "$at" in (*' (deleted)') gone=gone; at="${at% (deleted)}" ;; esac
+    case "$at" in
+      ("$dir"|"$dir"/*) say "$kind $up $([ "$base" = "$shown" ] && [ "$deployed" -gt 0 ] && [ $(( listed - up )) -lt "$deployed" ] && echo old || echo new) $gone" ;;
+      ("$base"|"$base"/*) say "$kind $up $([ "$base" != "$shown" ] && echo old || echo new) $gone" ;;
     esac
   done)"
-  fact app "workers running (each could say when it started)" "$(say "$workers" | awk 'NF { n[$1]++; if (!($1 in least) || $2 < least[$1]) least[$1] = $2; if ($3 == "old") old++ } END { for (k in n) out = out (out ? ", " : "") k " x" n[k] " (the youngest up " int(least[k] / 60) " min)"; print (out ? out : "none") "; still running code from before the last deploy: " old + 0 }')"
+  fact app "workers running (each could say when it started)" "$(say "$workers" | awk '
+    NF { n[$1]++; if (!($1 in least) || $2 < least[$1]) least[$1] = $2; if ($3 == "old") { old[$1]++; if ($4 == "gone") gone++ } }
+    END {
+      for (k in n) out = out (out ? ", " : "") k " x" n[k] " (the youngest up " int(least[k] / 60) " min)"
+      for (k in old) stale = stale (stale ? ", " : "") k " x" old[k]
+      print (out ? out : "none") "; still running code from before the last deploy: " (stale ? stale : "none") (gone ? "; of them, in a folder that has since been deleted: " gone : "")
+    }')"
   fact file "programs supervisor keeps running for it" "$(grep -lF "$base" /etc/supervisor/conf.d/*.conf 2>/dev/null | while read -r program; do
     kind="$(sed -nE "s/^command[[:space:]]*=.*artisan[[:space:]]+($RUNNERS).*/\1/p" "$program" | head -1)"
     say "${kind:-something else} x$(sed -nE 's/^numprocs[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' "$program" | head -1 | some 1)"
@@ -499,7 +513,7 @@ say
 say "== 8. Scheduled and long-running work outside the apps (SkyLock today: each app's own schedule)"
 fact tool "lines in $me's crontab" "$(crontab -l 2>/dev/null | grep -cvE '^[[:space:]]*(#|$|[A-Z_]+=)'), of them Laravel schedulers $(crontab -l 2>/dev/null | grep -v '^[[:space:]]*#' | grep -c 'schedule:run')"
 if [ "$ROOT" = yes ]; then fact root "lines in root's crontab" "$(asroot crontab -l | grep -cvE '^[[:space:]]*(#|$|[A-Z_]+=)')"; else hidden "root's crontab"; fi
-fact file "jobs in /etc/cron.d that no package put there" "$(for job in /etc/cron.d/*; do [ -f "$job" ] && ! dpkg -S "$job" >/dev/null 2>&1 && echo "${job##*/}"; done | join | grep . || echo none)"
+fact file "jobs in /etc/cron.d that no package lists as its own" "$(for job in /etc/cron.d/*; do [ -f "$job" ] && ! dpkg -S "$job" >/dev/null 2>&1 && echo "${job##*/}"; done | join | grep . || echo none)"
 fact file "programs supervisor is told to keep running" "$(ls /etc/supervisor/conf.d/*.conf 2>/dev/null | wc -l)"
 if [ "$ROOT" = yes ] && command -v supervisorctl >/dev/null; then fact root "of them, not running now" "$(asroot supervisorctl status | grep -cv RUNNING)"; elif command -v supervisorctl >/dev/null; then hidden "whether supervisor's programs are running"; fi
 fact tool "units systemd says failed" "$(systemctl --failed --no-legend --plain 2>/dev/null | awk '{ print $1 }' | join | grep . || echo none)"
@@ -516,7 +530,7 @@ fact file "memory" "$(awk '/^MemTotal:/ { total = $2 } /^MemAvailable:/ { free =
 fact file "load over 15 minutes, against its processors" "$(cut -d' ' -f3 /proc/loadavg) on $(grep -c '^processor' /proc/cpuinfo)"
 fact file "processes the kernel killed for want of memory since it started" "$(awk '$1 == "oom_kill" { print $2; found = 1 } END { if (!found) print "unknown" }' /proc/vmstat)"
 if [ "$(awk '$1 == "oom_kill" { print $2 }' /proc/vmstat 2>/dev/null || echo 0)" != 0 ]; then
-  if [ "$ROOT" = yes ]; then fact root "what it killed, as far back as the journal goes" "$(asroot journalctl -k --no-pager | sed -n 's/.*Killed process [0-9]* (\([^)]*\)).*/\1/p' | sort | uniq -c | awk '{ printf "%s%s x%s", sep, $2, $1; sep = ", " }' | some 'no longer in the journal')"
+  if [ "$ROOT" = yes ]; then fact root "what it killed, as far back as the journal and the kernel's log files go" "$({ asroot journalctl -k --no-pager; asroot zcat -f /var/log/kern.log*; } | sed -n 's/.*Killed process \([0-9]*\) (\([^)]*\)).*/\1 \2/p' | sort -u | awk '{ print $2 }' | sort | uniq -c | awk '{ printf "%s%s x%s", sep, $2, $1; sep = ", " }' | some 'no longer in either')"
   else hidden "which programs the kernel killed for want of memory"; fi
 fi
 [ -r /proc/pressure/memory ] && fact file "share of the last 5 minutes something waited on memory" "$(sed -n 's/^some.*avg300=\([0-9.]*\).*/\1%/p' /proc/pressure/memory)"
@@ -539,24 +553,50 @@ done
   /^Commandline:/ { nightly = ($2 ~ /\/unattended-upgrade$/) }
   /^Upgrade:/ { upgrade = 1 }
   /^End-Date:/ { if (upgrade && nightly) { night = date; nights++ } else if (upgrade) { hand = date; hands++ } }
-  END { print "the nightly job last upgraded something|" (night ? night : "not in this log") ", " nights + 0 " time(s) in it"; print "somebody last upgraded something by hand|" (hand ? hand : "not in this log") ", " hands + 0 " time(s) in it" }' | while IFS='|' read -r label value; do fact file "$label" "$value"; done
-log=/var/log/unattended-upgrades/unattended-upgrades.log
-if [ -e "$log" ]; then
-  how="$(how_of "$log")"
-  if [ "$how" = none ]; then hidden "errors in the automatic updates' own log"; else fact "$how" "errors and warnings in the automatic updates' own log" "$(slurp "$log" | grep -cE ' (ERROR|WARNING) ')"; fi
-fi
-# Each source: when the copy this server has was published, and when the source's own copy was. A source apt
-# can no longer refresh keeps an old copy and says nothing.
-apt-get indextargets --format '$(REPO_URI) $(RELEASE)' 2>/dev/null | sort -u | while read -r address release; do
-  [ -n "$address" ] || continue
-  shown="${address#*://}"; shown="${shown#*@}"
-  case "$address" in *@*) fact file "source ${shown%/} $release" "signs in, so it isn't fetched"; continue ;; esac
-  name="${shown//_/%5f}"; name="${name//\//_}"; copy="/var/lib/apt/lists/${name}dists_${release}_InRelease"; [ -e "$copy" ] || copy="${copy%InRelease}Release"
-  [ -r "$copy" ] || { fact file "source ${shown%/} $release" "this server has no copy of its release file"; continue; }
+  END { print "the nightly job last upgraded something|" (night ? night ", " nights " time(s) in apt\x27s two newest logs" : "not in apt\x27s two newest logs"); print "somebody last upgraded something by hand|" (hand ? hand ", " hands " time(s) in apt\x27s two newest logs" : "not in apt\x27s two newest logs") }' | while IFS='|' read -r label value; do fact file "$label" "$value"; done
+log=/var/log/unattended-upgrades/unattended-upgrades.log; how="$(how_of "$log")"
+if [ "$how" != none ]; then fact "$how" "errors and warnings in the automatic updates' own log" "$(slurp "$log" | grep -cE ' (ERROR|WARNING) ')"
+elif [ "$ROOT" = yes ]; then fact root "the automatic updates' own log" "there is none"
+else hidden "errors in the automatic updates' own log"; fi
+# apt's own stamps. The nightly refresh touches the first only when every source answered, the second when any did.
+# SkyLock shows the second as "lists refreshed", so one source apt can't refresh hides behind the rest.
+stamp() { local at; at="$(changed "/var/lib/apt/periodic/$1")"; if [ -n "$at" ]; then day "$at"; else echo 'no stamp'; fi; }
+fact file "apt's nightly refresh last ended with no error" "$(stamp update-stamp)"
+fact file "apt last refreshed at least one source (what SkyLock shows as its lists refreshed)" "$(stamp update-success-stamp)"
+# Each source: when apt last rewrote its release file here, when that copy was published, and when the source's own
+# was. apt rewrites every source's file on a refresh, changed or not, so one left behind is one it couldn't refresh.
+mapfile -t TARGETS < <(apt-get indextargets --format '$(REPO_URI) $(RELEASE)' 2>/dev/null | sort -u | grep .)
+named() { local shown="${1#*://}"; shown="${shown#*@}"; echo "${shown%/} $2"; }
+copy_of() {
+  local shown="${1#*://}" name copy; shown="${shown#*@}"
+  name="${shown//_/%5f}"; name="${name//\//_}"; copy="/var/lib/apt/lists/${name}dists_${2//\//_}_InRelease"
+  [ -e "$copy" ] || copy="${copy%InRelease}Release"
+  echo "$copy"
+}
+looked=0
+for target in "${TARGETS[@]}"; do
+  read -r address release <<<"$target"; kept="$(stat -c %Z "$(copy_of "$address" "$release")" 2>/dev/null || echo 0)"
+  [ "$kept" -gt "$looked" ] && looked="$kept"
+done
+fact file "sources apt didn't refresh when it last refreshed the others" "$(for target in "${TARGETS[@]}"; do
+  read -r address release <<<"$target"; kept="$(stat -c %Z "$(copy_of "$address" "$release")" 2>/dev/null || echo 0)"
+  [ "$kept" -gt 0 ] && [ "$kept" -lt $(( looked - 86400 )) ] && echo "$(named "$address" "$release") (last on $(day "$kept"))"
+done | join ';' | some)"
+for target in "${TARGETS[@]}"; do
+  read -r address release <<<"$target"; source="$(named "$address" "$release")"
+  case "$address" in *@*) fact file "source $source" "signs in, so it isn't fetched"; continue ;; esac
+  copy="$(copy_of "$address" "$release")"
+  [ -r "$copy" ] || { fact file "source $source" "this server has no copy of its release file"; continue; }
   theirs="$(curl -fsSL --max-time 12 "${address}dists/${release}/InRelease" 2>/dev/null || curl -fsSL --max-time 12 "${address}dists/${release}/Release" 2>/dev/null)"
   had="$(date -u -d "$(field Date < "$copy")" +%s 2>/dev/null || echo 0)"; has="$(date -u -d "$(field Date <<<"$theirs")" +%s 2>/dev/null || echo 0)"
   renamed=""; for key in Origin Label Suite Codename; do [ -n "$theirs" ] && [ "$(field "$key" < "$copy")" != "$(field "$key" <<<"$theirs")" ] && renamed+="$key "; done
-  fact tool "source ${shown%/} $release" "this server's copy is from $(day "$had"); $(if [ "$has" -eq 0 ]; then echo "the source couldn't be asked"; elif [ "$has" -gt "$had" ]; then echo "the source has published since: its copy is $(now="$has" ago "$had") newer"; else echo 'the same as the source'; fi)$([ -n "$renamed" ] && echo "; it calls itself something else now (${renamed% }), which apt refuses until someone accepts it")"
+  # A mirror takes hours to catch up with what it copies, so a newer copy at the source is no sign of trouble. Being left behind is.
+  kept="$(stat -c %Z "$copy" 2>/dev/null || echo 0)"
+  fact tool "source $source" "this server's copy was published $(day "$had"); $(
+    if [ "$has" -eq 0 ]; then echo "the source couldn't be asked"
+    elif [ "$has" -le "$had" ]; then echo 'the same as the source'
+    else echo "the source's own is $(now="$has" ago "$had") newer"; fi
+  )$([ "$kept" -lt $(( looked - 86400 )) ] && echo "; apt didn't refresh it when it last refreshed the others")$([ -n "$renamed" ] && echo "; it calls itself something else now (${renamed% }), which apt refuses until someone accepts it")"
 done
 if command -v pro >/dev/null 2>&1; then
   pro_says="$(timeout 90 pro security-status --format json 2>/dev/null)"
@@ -570,14 +610,22 @@ fi
 
 say
 say "== 11. Old code still running (SkyLock today: a restart the server asks for, nginx, and nine programs' start times)"
-scan='for maps in /proc/[0-9]*/maps; do
-  if head -c1 "$maps" >/dev/null 2>&1; then echo seen; else echo unseen; continue; fi
-  gone="$(grep -E "\.so[^ ]* \(deleted\)$" "$maps" 2>/dev/null | awk "{ print \$(NF - 1) }" | sed "s|.*/||" | sort -u | paste -sd, -)"
-  [ -n "$gone" ] && echo "old $(cat "${maps%/maps}/comm" 2>/dev/null) still has $gone"
-done | awk "\$1 == \"seen\" { seen++; all++; next } \$1 == \"unseen\" { all++; next } { sub(/^old /, \"\"); n[\$0]++ } END { for (line in n) print n[line] \" x \" line; print \"looked into \" seen + 0 \" of \" all + 0 \" processes\" }"'
-bash -c "$scan" 2>/dev/null | while IFS= read -r line; do fact file "as $me: a library replaced on disk, the old one still loaded" "$line"; done
+# One search over the maps of every process that isn't the kernel's own; "$@" is who asks (nobody, or sudo).
+old_libraries() {
+  local maps=() dir seen
+  for dir in /proc/[0-9]*; do [ -n "$(tr -d '\0' < "$dir/cmdline" 2>/dev/null | head -c 1)" ] && maps+=("$dir/maps"); done
+  seen="$("$@" grep -c '' "${maps[@]}" 2>/dev/null | wc -l)"
+  "$@" grep -HE '\.so[^ ]* \(deleted\)$' "${maps[@]}" 2>/dev/null | awk '
+    { id = $1; sub(/^\/proc\//, "", id); sub(/\/.*/, "", id); lib = $(NF - 1); sub(/.*\//, "", lib)
+      if (!((id, lib) in had)) { had[id, lib] = 1; libs[id] = libs[id] (libs[id] ? "," : "") lib } }
+    END { for (id in libs) print id, libs[id] }' | while read -r id libs; do
+    echo "$(cat "/proc/$id/comm" 2>/dev/null || echo 'a program that has gone') still has $libs"
+  done | sort | uniq -c | awk '{ count = $1; $1 = ""; print count " x" $0 }'
+  echo "looked into $seen of ${#maps[@]} processes"
+}
+old_libraries | while IFS= read -r line; do fact file "as $me: a library replaced on disk, the old one still loaded" "$line"; done
 if [ "$ROOT" = yes ]; then
-  asroot bash -c "$scan" | while IFS= read -r line; do fact root "as root: a library replaced on disk, the old one still loaded" "$line"; done
+  old_libraries sudo -n | while IFS= read -r line; do fact root "as root: a library replaced on disk, the old one still loaded" "$line"; done
   command -v needrestart >/dev/null && fact root "services needrestart would restart" "$(asroot needrestart -b -r l | sed -n 's/^NEEDRESTART-SVC: //p' | join | grep . || echo none)"
 else
   hidden "which programs still have a replaced library loaded (every process, and needrestart's list)"
@@ -586,8 +634,8 @@ fi
 say
 say "== 12. Backups (SkyLock today: blind). Evidence only: nothing on a server shows a backup can be restored"
 fact tool "backup programs installed" "$(for tool in aws s3cmd rclone restic borg pgbackrest wal-g barman mysqldump pg_dump mydumper; do command -v "$tool" >/dev/null 2>&1 && echo "$tool"; done | join | grep . || echo none)"
-dumps="$(find "$HOME" /var/backups -xdev -maxdepth 4 \( -name node_modules -o -name vendor -o -name .git \) -prune -o -type f \( -name '*.sql' -o -name '*.sql.gz' -o -name '*.dump' -o -name '*.sql.zst' -o -name '*.bak' \) -printf '%T@ %s\n' 2>/dev/null | sort -n)"
-fact file "database dumps lying in $me's home or /var/backups" "$(say "$dumps" | grep -c .)$([ -n "$dumps" ] && echo ", $(say "$dumps" | awk '{ bytes += $2 } END { printf "%d MB", bytes / 1048576 }') in all, the newest $(ago "$(say "$dumps" | tail -1 | cut -d. -f1)") old")"
+dumps="$(find "$HOME" /var/backups -xdev -maxdepth 5 \( -name node_modules -o -name vendor -o -name .git -o -path '*/database/schema' \) -prune -o -type f \( -name '*.sql' -o -name '*.sql.gz' -o -name '*.sql.bz2' -o -name '*.sql.xz' -o -name '*.sql.zst' -o -name '*.dump' -o -name '*.dump.gz' -o -name '*.pgdump' \) -printf '%T@ %s\n' 2>/dev/null | sort -n)"
+fact file "database dumps lying in $me's home or /var/backups (by their names)" "$(say "$dumps" | grep -c .)$([ -n "$dumps" ] && echo ", $(say "$dumps" | awk '{ bytes += $2 } END { if (bytes < 1048576) print "under 1 MB"; else printf "%d MB", bytes / 1048576 }') in all, the newest $(ago "$(say "$dumps" | tail -1 | cut -d. -f1)") old")"
 say "  the provider's snapshots, and Forge's own database backups: not on the server to see. Their APIs know."
 
 say
@@ -609,16 +657,25 @@ if ! sudo -n true 2>/dev/null && [ -t 0 ] && [ -t 1 ]; then
   sudo -v
 fi
 sudo -n true 2>/dev/null && ROOT=yes
+# sudo forgets its password after a while with nothing asked of it; one reminder a minute keeps it for the whole run.
+if [ "$ROOT" = yes ]; then
+  ( while sleep 50; do sudo -n -v 2>/dev/null || exit 0; done ) </dev/null >/dev/null 2>&1 &
+  KEEP=$!; trap 'pkill -P "$KEEP" 2>/dev/null; kill "$KEEP" 2>/dev/null' EXIT
+fi
 
 # Everything is printed as it's found, and counted on the way past.
 main </dev/null | {
   tee /dev/fd/3 | awk '
     /\[(file|app|tool|root)\]$/ { got[$NF]++ }
+    /: sudo stopped answering, so this is not known$/ { lost++ }
     /: only root can say$/ { line = $0; sub(/^ +/, "", line); sub(/: only root can say$/, "", line); hidden[++count] = line }
     END {
       print ""; print "== In all"
       printf "  the reporter could read from a plain file: %d\n  the reporter could ask PHP or the app: %d\n  needed a command: %d\n  needed root: %d\n", got["[file]"], got["[app]"], got["[tool]"], got["[root]"]
       if (count) { print "  only root could say, and nobody asked as root:"; for (i = 1; i <= count; i++) print "    " hidden[i] }
-      print ""; print "done"
+      if (lost) print "  answers lost because sudo stopped answering partway: " lost ". Run it again."
     }'
 } 3>&1
+say "  it took $SECONDS seconds"
+say
+say "done"
