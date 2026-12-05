@@ -20,7 +20,10 @@
 #   - requests ten addresses from each site, over loopback;
 #   - asks sshd, Redis and memcached one question each, over loopback;
 #   - fetches each package source's release file.
-# Asked as root, each question leaves a line in the server's own sudo log.
+# Asked as root, it puts every question for root first and then gives root up,
+# before Composer or the app runs: neither should run where sudo still answers.
+# (Composer forgets sudo's password itself each time it runs.) Each question to
+# root leaves a line in the server's own sudo log.
 #
 # It prints names (sites, units, programs, package sources) and never a
 # secret, an address, a person's name or a file's contents. Read it before
@@ -31,11 +34,7 @@ export LC_ALL=C
 me="$(id -un)"
 now="$(date +%s)"
 say() { printf '%s\n' "$*"; }
-# An answer root gave counts only while sudo still answers: once it stops, an empty answer would read as "none".
-fact() {
-  if [ "$1" = root ] && ! sudo -n true 2>/dev/null; then printf '  %s: sudo stopped answering, so this is not known\n' "$2"; return; fi
-  printf '  %s: %s  [%s]\n' "$2" "$3" "$1"
-}
+fact() { printf '  %s: %s  [%s]\n' "$2" "$3" "$1"; }
 hidden() { printf '  %s: only root can say\n' "$1"; }
 yn() { if "$@" >/dev/null 2>&1; then echo yes; else echo no; fi; }
 day() { date -u -d "@$1" '+%Y-%m-%d' 2>/dev/null || echo unknown; }
@@ -46,10 +45,30 @@ join() { if [ "${1:-,}" = ' ' ]; then paste -sd' ' -; else paste -sd"${1:-,}" - 
 some() { grep . || echo "${1:-none}"; }
 
 ROOT=no
-asroot() { [ "$ROOT" = yes ] && sudo -n "$@" 2>/dev/null; }
-# Who can read a file (file, root or none), and its contents from whoever can.
-how_of() { if [ -r "$1" ]; then echo file; elif asroot test -e "$1"; then echo root; else echo none; fi; }
-slurp() { cat "$@" 2>/dev/null || asroot cat "$@"; }
+# What only root can read is read once, first (ask_root, below), and kept here: a file's text, or how many of its
+# lines match. Nothing asks sudo after that.
+declare -A R_HAS R_TEXT R_COUNT
+R_SSHD=""; R_ROOTKEYS=""; R_NOPASSWD=""; R_JAILS=""; R_BANNED=""; R_LISTENERS=""; R_ROOTCRON=""; R_SUPERVISOR=""; R_KILLED=""; R_LIBS=""; R_NEEDRESTART=""; R_DOCKER=""
+root_reads() {  # a file this user can't read: its text, or only what a sed leaves of it
+  [ -r "$1" ] && return 0
+  sudo -n test -e "$1" 2>/dev/null || return 0
+  if [ -n "${2:-}" ]; then R_TEXT[$1]="$(sudo -n sed -E "$2" "$1" 2>/dev/null)"; else R_TEXT[$1]="$(sudo -n cat "$1" 2>/dev/null)"; fi
+  R_HAS[$1]=1
+}
+root_counts() {  # a log this user can't read: how many of its lines match
+  [ -r "$1" ] && return 0
+  sudo -n test -e "$1" 2>/dev/null || return 0
+  R_COUNT[$1]="$(sudo -n grep -cE "$2" "$1" 2>/dev/null)"; R_HAS[$1]=1
+}
+# Who can read a file (file, root or none), its contents from whoever could, and how many of its lines match.
+how_of() { if [ -r "$1" ]; then echo file; elif [ -n "${R_HAS[$1]:-}" ]; then echo root; else echo none; fi; }
+slurp() { local file; for file in "$@"; do if [ -r "$file" ]; then cat "$file"; elif [ -n "${R_HAS[$file]:-}" ]; then printf '%s\n' "${R_TEXT[$file]:-}"; fi; done; }
+count_in() { if [ -r "$1" ]; then grep -cE "$2" "$1"; else echo "${R_COUNT[$1]:-0}"; fi; }
+AUTH_LOG=/var/log/auth.log; AUTH_FAILS='Failed password|Invalid user|Connection closed by (authenticating|invalid) user'
+UPGRADES_LOG=/var/log/unattended-upgrades/unattended-upgrades.log; UPGRADES_TROUBLE=' (ERROR|WARNING) '
+FPM_FULL='reached pm\.max_children'
+keys() { grep -cvE '^[[:space:]]*(#|$)'; }
+oom_kills() { awk '$1 == "oom_kill" { print $2; found = 1 } END { if (!found) print "unknown" }' /proc/vmstat 2>/dev/null; }
 # Who can read a file, by its mode: never the owner's name.
 readers() { case "$(stat -L -c %a "$1" 2>/dev/null)" in '') echo "can't be seen" ;; *[4567]) echo 'every user on the server' ;; *[4567]?) echo 'its owner and group' ;; *) echo 'its owner only' ;; esac; }
 
@@ -68,6 +87,20 @@ ask_port() (
   printf '%b' "$2" >&9
   while [ "$lines" -gt 0 ] && IFS= read -r -t 2 reply <&9; do printf '%s\n' "${reply%$'\r'}"; lines=$(( lines - 1 )); done
 )
+
+# One search over the maps of every process that isn't the kernel's own; "$@" is who asks (nobody, or sudo).
+old_libraries() {
+  local maps=() dir seen
+  for dir in /proc/[0-9]*; do [ -n "$(tr -d '\0' < "$dir/cmdline" 2>/dev/null | head -c 1)" ] && maps+=("$dir/maps"); done
+  seen="$("$@" grep -c '' "${maps[@]}" 2>/dev/null | wc -l)"
+  "$@" grep -HE '\.so[^ ]* \(deleted\)$' "${maps[@]}" 2>/dev/null | awk '
+    { id = $1; sub(/^\/proc\//, "", id); sub(/\/.*/, "", id); lib = $(NF - 1); sub(/.*\//, "", lib)
+      if (!((id, lib) in had)) { had[id, lib] = 1; libs[id] = libs[id] (libs[id] ? "," : "") lib } }
+    END { for (id in libs) print id, libs[id] }' | while read -r id libs; do
+    echo "$(cat "/proc/$id/comm" 2>/dev/null || echo 'a program that has gone') still has $libs"
+  done | sort | uniq -c | awk '{ count = $1; $1 = ""; print count " x" $0 }'
+  echo "looked into $seen of ${#maps[@]} processes"
+}
 
 # What a booted app answers: "how|question|answer" lines. Yes, no, a count, or a word from a fixed list; never a value.
 read -r -d '' ASK_APP <<'PHP'
@@ -172,7 +205,7 @@ main() {
 say "== 0. Who's asking"
 say "  $(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-unknown}"), up since $(uptime -s 2>/dev/null || echo unknown) by its own clock"
 say "  as $me, in the groups: $(id -Gn | tr ' ' '\n' | grep -xE 'sudo|adm|docker|www-data|systemd-journal' | join ' ')"
-say "  asking as root too: $ROOT"
+say "  asking as root too: $ROOT$([ "$ROOT" = yes ] && echo ' (root was asked first, then given up before anything of the app ran)')"
 fact file "whose machine it is" "$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || echo unknown)"
 fact file "other users' processes are hidden from this one" "$(yn grep -qE 'hidepid=(1|2|invisible|noaccess)' /proc/mounts)"
 
@@ -202,7 +235,7 @@ fact file "sshd config files this user can't read" "$unreadable of $(( ${#SSHD_F
 offered="$(timeout 10 ssh -n -o BatchMode=yes -o PreferredAuthentications=none -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5 -p "$(sshd_reads port 22)" "$me@127.0.0.1" true 2>&1 | sed -n 's/.*Permission denied (\([a-z,-]*\)).*/\1/p' | head -1)"
 fact tool "ways of signing in sshd offers $me (asked over loopback, as a check from outside could)" "${offered:-couldn\'t ask}"
 if [ "$ROOT" = yes ]; then
-  effective="$(asroot sshd -T)"
+  effective="$R_SSHD"
   for key in passwordauthentication permitrootlogin kbdinteractiveauthentication maxauthtries; do
     fact root "sshd's own answer for $key" "$(awk -v key="$key" '$1 == key { print $2; exit }' <<<"$effective")"
   done
@@ -210,20 +243,18 @@ if [ "$ROOT" = yes ]; then
 else
   hidden "sshd's own answer (sshd -T) on passwords and root"
 fi
-keys() { grep -cvE '^[[:space:]]*(#|$)'; }
 if [ -r "$HOME/.ssh/authorized_keys" ]; then
   fact file "keys that can sign in as $me" "$(keys < "$HOME/.ssh/authorized_keys"), by kind: $(grep -vE '^[[:space:]]*(#|$)' "$HOME/.ssh/authorized_keys" | grep -oE '(^|[[:space:]])(ssh-[a-z0-9]+|ecdsa-[a-z0-9-]+|sk-[a-z0-9@.-]+)[[:space:]]' | tr -d ' \t' | sort | uniq -c | awk '{ printf "%s%s x%s", sep, $2, $1; sep = ", " }' | some)"
 fi
-if [ "$ROOT" = yes ]; then fact root "keys that can sign in as root" "$(asroot cat /root/.ssh/authorized_keys | keys)"; else hidden "keys that can sign in as root"; fi
+if [ "$ROOT" = yes ]; then fact root "keys that can sign in as root" "$R_ROOTKEYS"; else hidden "keys that can sign in as root"; fi
 fact file "accounts with a shell" "$(awk -F: '$7 !~ /(nologin|false|sync|shutdown|halt)$/ { all++; if ($3 >= 1000 && $3 < 65000) people++ } END { print all + 0 ", besides the system'"'"'s own " people + 0 }' /etc/passwd)"
 fact file "accounts in the sudo group" "$(awk -F: '$1 == "sudo" { print ($4 == "" ? 0 : split($4, members, ",")) }' /etc/group)"
-if [ "$ROOT" = yes ]; then fact root "sudo rules that ask for no password" "$(asroot grep -rh NOPASSWD /etc/sudoers /etc/sudoers.d | grep -cv '^[[:space:]]*#')"; else hidden "sudo rules that ask for no password"; fi
+if [ "$ROOT" = yes ]; then fact root "sudo rules that ask for no password" "$R_NOPASSWD"; else hidden "sudo rules that ask for no password"; fi
 if [ -d /etc/fail2ban ]; then
   fact file "fail2ban" "installed, $(pgrep -x fail2ban-server >/dev/null 2>&1 && echo running || echo 'not running'); set to start with the server: $(yn test -e /etc/systemd/system/multi-user.target.wants/fail2ban.service)"
   if [ "$ROOT" = yes ]; then
-    jails="$(asroot fail2ban-client status | sed -n 's/.*Jail list:[[:space:]]*//p')"
-    fact root "fail2ban's jails" "${jails:-none}"
-    fact root "addresses fail2ban shuts out now" "$(for jail in ${jails//,/ }; do asroot fail2ban-client status "$jail" | awk '/Currently banned/ { print $NF }'; done | awk '{ n += $1 } END { print n + 0 }')"
+    fact root "fail2ban's jails" "${R_JAILS:-none}"
+    fact root "addresses fail2ban shuts out now" "${R_BANNED:-0}"
   else
     hidden "fail2ban's jails, and how many addresses it shuts out"
   fi
@@ -231,9 +262,9 @@ else
   fact file "fail2ban" "not installed"
 fi
 fact tool "sign-ins in the last 30 days (wtmp)" "$(last -w -s -30days 2>/dev/null | awk 'NF >= 3 && $1 != "reboot" && $1 != "wtmp" && $1 != "wtmpdb" { n++; who[$1] = 1; from[$3] = 1 } END { for (w in who) users++; for (f in from) places++; print n + 0 ", by " users + 0 " account(s), from " places + 0 " place(s)" }')"
-if [ -e /var/log/auth.log ]; then
-  how="$(how_of /var/log/auth.log)"
-  if [ "$how" = none ]; then hidden "failed sign-in attempts (auth.log)"; else fact "$how" "failed sign-in attempts in auth.log since it was last rotated" "$(slurp /var/log/auth.log | grep -cE 'Failed password|Invalid user|Connection closed by (authenticating|invalid) user')"; fi
+if [ -e "$AUTH_LOG" ]; then
+  how="$(how_of "$AUTH_LOG")"
+  if [ "$how" = none ]; then hidden "failed sign-in attempts (auth.log)"; else fact "$how" "failed sign-in attempts in auth.log since it was last rotated" "$(count_in "$AUTH_LOG" "$AUTH_FAILS")"; fi
 fi
 
 say
@@ -267,7 +298,7 @@ else
 fi
 fact file "UDP ports it listens on (port and where bound)" "$(listening u | join ';' | some)"
 if [ "$ROOT" = yes ]; then
-  fact root "which program listens on each TCP port" "$(asroot ss -H -tlnp | awk '{ port = $4; sub(/.*:/, "", port); name = "?"; if ($0 ~ /users:\(\("/) { name = $0; sub(/.*users:\(\("/, "", name); sub(/".*/, "", name) } print port, name }' | sort -u | sort -k1,1n | join ';')"
+  fact root "which program listens on each TCP port" "$(say "$R_LISTENERS" | awk '{ port = $4; sub(/.*:/, "", port); name = "?"; if ($0 ~ /users:\(\("/) { name = $0; sub(/.*users:\(\("/, "", name); sub(/".*/, "", name) } print port, name }' | sort -u | sort -k1,1n | join ';')"
 else
   hidden "which program listens on each port"
 fi
@@ -283,9 +314,8 @@ if listening t | grep -q '^6379 '; then
   fi
 fi
 for conf in /etc/redis/redis.conf /etc/valkey/valkey.conf; do
-  [ -e "$conf" ] || asroot test -e "$conf" || continue
   how="$(how_of "$conf")"
-  if [ "$how" = none ]; then hidden "Redis's own settings in $conf (where it listens, its password)"; continue; fi
+  if [ "$how" = none ]; then [ "$ROOT" = no ] && [ -d "${conf%/*}" ] && hidden "Redis's own settings in $conf (where it listens, its password)"; continue; fi
   fact "$how" "Redis is told to listen on" "$(slurp "$conf" | awk '$1 == "bind" { $1 = ""; print }' | scopes)"
   fact "$how" "Redis has a password, or users of its own" "$(slurp "$conf" | grep -qE '^(requirepass|user|aclfile)[[:space:]]+[^[:space:]]' && echo yes || echo no)"
 done
@@ -408,7 +438,7 @@ for program in /usr/sbin/php-fpm[0-9]*; do
   log="/var/log/php$version-fpm.log"
   if [ -e "$log" ]; then
     how="$(how_of "$log")"
-    if [ "$how" = none ]; then hidden "how often PHP $version ran out of workers (its log)"; else fact "$how" "times PHP $version ran out of workers, in its log" "$(slurp "$log" | grep -c 'reached pm.max_children')"; fi
+    if [ "$how" = none ]; then hidden "how often PHP $version ran out of workers (its log)"; else fact "$how" "times PHP $version ran out of workers, in its log" "$(count_in "$log" "$FPM_FULL")"; fi
   fi
 done
 
@@ -483,8 +513,8 @@ for app in "${APPS[@]}"; do
   found=""
   crontab -l 2>/dev/null | grep -v '^[[:space:]]*#' | grep -F "$base" | grep -q 'schedule:run' && found+="$me's crontab, "
   cat /etc/crontab /etc/cron.d/* 2>/dev/null | grep -v '^[[:space:]]*#' | grep -F "$base" | grep -q 'schedule:run' && found+="/etc/crontab or /etc/cron.d, "
-  asroot crontab -l | grep -v '^[[:space:]]*#' | grep -F "$base" | grep -q 'schedule:run' && found+="root's crontab, "
-  grep -lF "$base" /etc/supervisor/conf.d/*.conf 2>/dev/null | xargs -r grep -l 'schedule:work' >/dev/null 2>&1 && found+="supervisor, "
+  say "$R_ROOTCRON" | grep -F "$base" | grep -q 'schedule:run' && found+="root's crontab, "
+  [ -n "$(grep -lF "$base" /etc/supervisor/conf.d/*.conf 2>/dev/null | xargs -r grep -l 'schedule:work' 2>/dev/null)" ] && found+="supervisor, "
   if [ -n "$found" ]; then fact tool "what runs its scheduler" "${found%, }"; else fact tool "what runs its scheduler" "nothing this user can see$([ "$ROOT" = yes ] || echo " (root's crontab is where it hasn't looked)")"; fi
   # Workers: this user's long-running artisan commands whose working folder is this app, or an older deploy of it. A word from a fixed list, never the command.
   # Where each deploy has a folder of its own, the folder a worker runs in says which deploy it is. Elsewhere, when it started does.
@@ -512,10 +542,10 @@ done
 say
 say "== 8. Scheduled and long-running work outside the apps (SkyLock today: each app's own schedule)"
 fact tool "lines in $me's crontab" "$(crontab -l 2>/dev/null | grep -cvE '^[[:space:]]*(#|$|[A-Z_]+=)'), of them Laravel schedulers $(crontab -l 2>/dev/null | grep -v '^[[:space:]]*#' | grep -c 'schedule:run')"
-if [ "$ROOT" = yes ]; then fact root "lines in root's crontab" "$(asroot crontab -l | grep -cvE '^[[:space:]]*(#|$|[A-Z_]+=)')"; else hidden "root's crontab"; fi
+if [ "$ROOT" = yes ]; then fact root "lines in root's crontab" "$(grep . <<<"$R_ROOTCRON" | grep -cvE '^[[:space:]]*[A-Z_]+=')"; else hidden "root's crontab"; fi
 fact file "jobs in /etc/cron.d that no package lists as its own" "$(for job in /etc/cron.d/*; do [ -f "$job" ] && ! dpkg -S "$job" >/dev/null 2>&1 && echo "${job##*/}"; done | join | grep . || echo none)"
 fact file "programs supervisor is told to keep running" "$(ls /etc/supervisor/conf.d/*.conf 2>/dev/null | wc -l)"
-if [ "$ROOT" = yes ] && command -v supervisorctl >/dev/null; then fact root "of them, not running now" "$(asroot supervisorctl status | grep -cv RUNNING)"; elif command -v supervisorctl >/dev/null; then hidden "whether supervisor's programs are running"; fi
+if [ "$ROOT" = yes ] && command -v supervisorctl >/dev/null; then fact root "of them, not running now" "$(grep . <<<"$R_SUPERVISOR" | grep -cv RUNNING)"; elif command -v supervisorctl >/dev/null; then hidden "whether supervisor's programs are running"; fi
 fact tool "units systemd says failed" "$(systemctl --failed --no-legend --plain 2>/dev/null | awk '{ print $1 }' | join | grep . || echo none)"
 fact tool "services running now" "$(systemctl list-units --type=service --state=running --no-legend --plain 2>/dev/null | awk '{ sub(/\.service$/, "", $1); print $1 }' | join | grep . || echo "couldn't ask")"
 
@@ -528,9 +558,9 @@ df -P -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null | awk 
 done
 fact file "memory" "$(awk '/^MemTotal:/ { total = $2 } /^MemAvailable:/ { free = $2 } /^SwapTotal:/ { swap = $2 } /^SwapFree:/ { swapfree = $2 } END { printf "%d MB, %d%% free; swap %d MB, %d MB of it used", total / 1024, free * 100 / total, swap / 1024, (swap - swapfree) / 1024 }' /proc/meminfo)"
 fact file "load over 15 minutes, against its processors" "$(cut -d' ' -f3 /proc/loadavg) on $(grep -c '^processor' /proc/cpuinfo)"
-fact file "processes the kernel killed for want of memory since it started" "$(awk '$1 == "oom_kill" { print $2; found = 1 } END { if (!found) print "unknown" }' /proc/vmstat)"
-if [ "$(awk '$1 == "oom_kill" { print $2 }' /proc/vmstat 2>/dev/null || echo 0)" != 0 ]; then
-  if [ "$ROOT" = yes ]; then fact root "what it killed, as far back as the journal and the kernel's log files go" "$({ asroot journalctl -k --no-pager; asroot zcat -f /var/log/kern.log*; } | sed -n 's/.*Killed process \([0-9]*\) (\([^)]*\)).*/\1 \2/p' | sort -u | awk '{ print $2 }' | sort | uniq -c | awk '{ printf "%s%s x%s", sep, $2, $1; sep = ", " }' | some 'no longer in either')"
+fact file "processes the kernel killed for want of memory since it started" "$(oom_kills)"
+if [ "$(oom_kills)" != 0 ] && [ "$(oom_kills)" != unknown ]; then
+  if [ "$ROOT" = yes ]; then fact root "what it killed, as far back as the journal and the kernel's log files go" "${R_KILLED:-no longer in either}"
   else hidden "which programs the kernel killed for want of memory"; fi
 fi
 [ -r /proc/pressure/memory ] && fact file "share of the last 5 minutes something waited on memory" "$(sed -n 's/^some.*avg300=\([0-9.]*\).*/\1%/p' /proc/pressure/memory)"
@@ -554,8 +584,8 @@ done
   /^Upgrade:/ { upgrade = 1 }
   /^End-Date:/ { if (upgrade && nightly) { night = date; nights++ } else if (upgrade) { hand = date; hands++ } }
   END { print "the nightly job last upgraded something|" (night ? night ", " nights " time(s) in apt\x27s two newest logs" : "not in apt\x27s two newest logs"); print "somebody last upgraded something by hand|" (hand ? hand ", " hands " time(s) in apt\x27s two newest logs" : "not in apt\x27s two newest logs") }' | while IFS='|' read -r label value; do fact file "$label" "$value"; done
-log=/var/log/unattended-upgrades/unattended-upgrades.log; how="$(how_of "$log")"
-if [ "$how" != none ]; then fact "$how" "errors and warnings in the automatic updates' own log" "$(slurp "$log" | grep -cE ' (ERROR|WARNING) ')"
+how="$(how_of "$UPGRADES_LOG")"
+if [ "$how" != none ]; then fact "$how" "errors and warnings in the automatic updates' own log" "$(count_in "$UPGRADES_LOG" "$UPGRADES_TROUBLE")"
 elif [ "$ROOT" = yes ]; then fact root "the automatic updates' own log" "there is none"
 else hidden "errors in the automatic updates' own log"; fi
 # apt's own stamps. The nightly refresh touches the first only when every source answered, the second when any did.
@@ -610,23 +640,10 @@ fi
 
 say
 say "== 11. Old code still running (SkyLock today: a restart the server asks for, nginx, and nine programs' start times)"
-# One search over the maps of every process that isn't the kernel's own; "$@" is who asks (nobody, or sudo).
-old_libraries() {
-  local maps=() dir seen
-  for dir in /proc/[0-9]*; do [ -n "$(tr -d '\0' < "$dir/cmdline" 2>/dev/null | head -c 1)" ] && maps+=("$dir/maps"); done
-  seen="$("$@" grep -c '' "${maps[@]}" 2>/dev/null | wc -l)"
-  "$@" grep -HE '\.so[^ ]* \(deleted\)$' "${maps[@]}" 2>/dev/null | awk '
-    { id = $1; sub(/^\/proc\//, "", id); sub(/\/.*/, "", id); lib = $(NF - 1); sub(/.*\//, "", lib)
-      if (!((id, lib) in had)) { had[id, lib] = 1; libs[id] = libs[id] (libs[id] ? "," : "") lib } }
-    END { for (id in libs) print id, libs[id] }' | while read -r id libs; do
-    echo "$(cat "/proc/$id/comm" 2>/dev/null || echo 'a program that has gone') still has $libs"
-  done | sort | uniq -c | awk '{ count = $1; $1 = ""; print count " x" $0 }'
-  echo "looked into $seen of ${#maps[@]} processes"
-}
 old_libraries | while IFS= read -r line; do fact file "as $me: a library replaced on disk, the old one still loaded" "$line"; done
 if [ "$ROOT" = yes ]; then
-  old_libraries sudo -n | while IFS= read -r line; do fact root "as root: a library replaced on disk, the old one still loaded" "$line"; done
-  command -v needrestart >/dev/null && fact root "services needrestart would restart" "$(asroot needrestart -b -r l | sed -n 's/^NEEDRESTART-SVC: //p' | join | grep . || echo none)"
+  grep . <<<"$R_LIBS" | while IFS= read -r line; do fact root "as root: a library replaced on disk, the old one still loaded" "$line"; done
+  command -v needrestart >/dev/null && fact root "services needrestart would restart" "${R_NEEDRESTART:-none}"
 else
   hidden "which programs still have a replaced library loaded (every process, and needrestart's list)"
 fi
@@ -634,8 +651,8 @@ fi
 say
 say "== 12. Backups (SkyLock today: blind). Evidence only: nothing on a server shows a backup can be restored"
 fact tool "backup programs installed" "$(for tool in aws s3cmd rclone restic borg pgbackrest wal-g barman mysqldump pg_dump mydumper; do command -v "$tool" >/dev/null 2>&1 && echo "$tool"; done | join | grep . || echo none)"
-dumps="$(find "$HOME" /var/backups -xdev -maxdepth 5 \( -name node_modules -o -name vendor -o -name .git -o -path '*/database/schema' \) -prune -o -type f \( -name '*.sql' -o -name '*.sql.gz' -o -name '*.sql.bz2' -o -name '*.sql.xz' -o -name '*.sql.zst' -o -name '*.dump' -o -name '*.dump.gz' -o -name '*.pgdump' \) -printf '%T@ %s\n' 2>/dev/null | sort -n)"
-fact file "database dumps lying in $me's home or /var/backups (by their names)" "$(say "$dumps" | grep -c .)$([ -n "$dumps" ] && echo ", $(say "$dumps" | awk '{ bytes += $2 } END { if (bytes < 1048576) print "under 1 MB"; else printf "%d MB", bytes / 1048576 }') in all, the newest $(ago "$(say "$dumps" | tail -1 | cut -d. -f1)") old")"
+dumps="$(find "$HOME" /var/backups -xdev -maxdepth 5 \( -name node_modules -o -name vendor -o -name .git -o -path '*/database/schema' \) -prune -o -type f \( -name '*.sql' -o -name '*.sql.gz' -o -name '*.sql.bz2' -o -name '*.sql.xz' -o -name '*.sql.zst' -o -name '*.dump' -o -name '*.dump.gz' -o -name '*.pgdump' \) -printf '%T@ %s %h\n' 2>/dev/null | sort -n)"
+fact file "database dumps lying in $me's home or /var/backups (by their names)" "$(say "$dumps" | grep -c .)$([ -n "$dumps" ] && echo ", $(say "$dumps" | awk '{ bytes += $2 } END { if (bytes < 1048576) print "under 1 MB"; else printf "%d MB", bytes / 1048576 }') in all, the newest $(ago "$(say "$dumps" | tail -1 | cut -d. -f1)") old; of them in a folder a site serves (public): $(say "$dumps" | grep -cE '/public(/|$)')")"
 say "  the provider's snapshots, and Forge's own database backups: not on the server to see. Their APIs know."
 
 say
@@ -644,7 +661,7 @@ fact file "snaps" "$(ls /snap 2>/dev/null | grep -vxE 'bin|README' | join | grep
 fact file "folders in /opt" "$(ls /opt 2>/dev/null | join | grep . || echo none)"
 if command -v docker >/dev/null 2>&1; then
   containers="$(docker ps -q 2>/dev/null | wc -l)"
-  if docker ps >/dev/null 2>&1; then fact tool "Docker containers running" "$containers"; elif [ "$ROOT" = yes ]; then fact root "Docker containers running" "$(asroot docker ps -q | wc -l)"; else hidden "Docker containers running"; fi
+  if docker ps >/dev/null 2>&1; then fact tool "Docker containers running" "$containers"; elif [ "$ROOT" = yes ]; then fact root "Docker containers running" "${R_DOCKER:-0}"; else hidden "Docker containers running"; fi
 else
   fact file "Docker" "not installed"
 fi
@@ -652,28 +669,56 @@ fact tool "Composer itself" "$(composer --version --no-interaction 2>/dev/null |
 fact tool "Node" "$(node --version 2>/dev/null | grep . || echo 'not found'), installed apart from the package $(ls "$HOME/.nvm/versions/node" 2>/dev/null | wc -l) time(s), global npm packages $(npm ls -g --depth=0 2>/dev/null | grep -c '^[+`|]')"
 }
 
+# Everything only root can say, asked before anything else and kept for main to print.
+ask_root() {
+  local file jail
+  R_SSHD="$(sudo -n sshd -T 2>/dev/null)"
+  R_ROOTKEYS="$(sudo -n cat /root/.ssh/authorized_keys 2>/dev/null | keys)"
+  R_NOPASSWD="$(sudo -n grep -rh NOPASSWD /etc/sudoers /etc/sudoers.d 2>/dev/null | grep -cv '^[[:space:]]*#')"
+  if [ -d /etc/fail2ban ]; then
+    R_JAILS="$(sudo -n fail2ban-client status 2>/dev/null | sed -n 's/.*Jail list:[[:space:]]*//p')"
+    R_BANNED="$(for jail in ${R_JAILS//,/ }; do sudo -n fail2ban-client status "$jail" 2>/dev/null | awk '/Currently banned/ { print $NF }'; done | awk '{ n += $1 } END { print n + 0 }')"
+  fi
+  root_counts "$AUTH_LOG" "$AUTH_FAILS"
+  root_counts "$UPGRADES_LOG" "$UPGRADES_TROUBLE"
+  for file in /var/log/php[0-9]*-fpm.log; do root_counts "$file" "$FPM_FULL"; done
+  root_reads /etc/ufw/user.rules; root_reads /etc/ufw/user6.rules
+  # Of Redis's settings, only where it listens and whether it has a password: the password itself stays with root.
+  for file in /etc/redis/redis.conf /etc/valkey/valkey.conf; do root_reads "$file" 's/^(requirepass|user|aclfile)[[:space:]]+[^[:space:]].*/\1 set/; /^(bind|requirepass|user|aclfile)[[:space:]]/!d'; done
+  for file in /etc/postgresql/*/*/postgresql.conf /etc/postgresql/*/*/conf.d/*.conf /etc/postgresql/*/*/pg_hba.conf; do root_reads "$file"; done
+  R_LISTENERS="$(sudo -n ss -H -tlnp 2>/dev/null)"
+  R_ROOTCRON="$(sudo -n crontab -l 2>/dev/null | grep -vE '^[[:space:]]*(#|$)')"
+  command -v supervisorctl >/dev/null && R_SUPERVISOR="$(sudo -n supervisorctl status 2>/dev/null)"
+  if [ "$(oom_kills)" != 0 ] && [ "$(oom_kills)" != unknown ]; then
+    R_KILLED="$({ sudo -n journalctl -k --no-pager -g 'Killed process' 2>/dev/null; sudo -n zgrep -h 'Killed process' /var/log/kern.log* 2>/dev/null; } | sed -n 's/.*Killed process \([0-9]*\) (\([^)]*\)).*/\1 \2/p' | sort -u | awk '{ print $2 }' | sort | uniq -c | awk '{ printf "%s%s x%s", sep, $2, $1; sep = ", " }')"
+  fi
+  R_LIBS="$(old_libraries sudo -n)"
+  command -v needrestart >/dev/null && R_NEEDRESTART="$(sudo -n needrestart -b -r l 2>/dev/null | sed -n 's/^NEEDRESTART-SVC: //p' | join)"
+  if command -v docker >/dev/null 2>&1 && ! docker ps >/dev/null 2>&1; then R_DOCKER="$(sudo -n docker ps -q 2>/dev/null | wc -l)"; fi
+  return 0
+}
+
 if ! sudo -n true 2>/dev/null && [ -t 0 ] && [ -t 1 ]; then
   say "For the answers only root has, sudo asks for its password."
   sudo -v
 fi
-sudo -n true 2>/dev/null && ROOT=yes
-# sudo forgets its password after a while with nothing asked of it; one reminder a minute keeps it for the whole run.
-if [ "$ROOT" = yes ]; then
-  ( while sleep 50; do sudo -n -v 2>/dev/null || exit 0; done ) </dev/null >/dev/null 2>&1 &
-  KEEP=$!; trap 'pkill -P "$KEEP" 2>/dev/null; kill "$KEEP" 2>/dev/null' EXIT
+if sudo -n true 2>/dev/null; then
+  ask_root
+  # Had sudo stopped answering partway, an empty answer would read as "none".
+  if ! sudo -n true 2>/dev/null; then say "sudo stopped answering while root was being asked. Run it again."; exit 1; fi
+  ROOT=yes
+  sudo -k
 fi
 
 # Everything is printed as it's found, and counted on the way past.
 main </dev/null | {
   tee /dev/fd/3 | awk '
     /\[(file|app|tool|root)\]$/ { got[$NF]++ }
-    /: sudo stopped answering, so this is not known$/ { lost++ }
     /: only root can say$/ { line = $0; sub(/^ +/, "", line); sub(/: only root can say$/, "", line); hidden[++count] = line }
     END {
       print ""; print "== In all"
       printf "  the reporter could read from a plain file: %d\n  the reporter could ask PHP or the app: %d\n  needed a command: %d\n  needed root: %d\n", got["[file]"], got["[app]"], got["[tool]"], got["[root]"]
       if (count) { print "  only root could say, and nobody asked as root:"; for (i = 1; i <= count; i++) print "    " hidden[i] }
-      if (lost) print "  answers lost because sudo stopped answering partway: " lost ". Run it again."
     }'
 } 3>&1
 say "  it took $SECONDS seconds"
