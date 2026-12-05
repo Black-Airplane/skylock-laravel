@@ -207,7 +207,7 @@ else
 fi
 keys() { grep -cvE '^[[:space:]]*(#|$)'; }
 if [ -r "$HOME/.ssh/authorized_keys" ]; then
-  fact file "keys that can sign in as $me" "$(keys < "$HOME/.ssh/authorized_keys"), of the older RSA or DSA kind $(grep -cE '(^|[[:space:]])ssh-(rsa|dss)[[:space:]]' "$HOME/.ssh/authorized_keys")"
+  fact file "keys that can sign in as $me" "$(keys < "$HOME/.ssh/authorized_keys"), by kind: $(grep -vE '^[[:space:]]*(#|$)' "$HOME/.ssh/authorized_keys" | grep -oE '(^|[[:space:]])(ssh-[a-z0-9]+|ecdsa-[a-z0-9-]+|sk-[a-z0-9@.-]+)[[:space:]]' | tr -d ' \t' | sort | uniq -c | awk '{ printf "%s%s x%s", sep, $2, $1; sep = ", " }' | some)"
 fi
 if [ "$ROOT" = yes ]; then fact root "keys that can sign in as root" "$(asroot cat /root/.ssh/authorized_keys | keys)"; else hidden "keys that can sign in as root"; fi
 fact file "accounts with a shell" "$(awk -F: '$7 !~ /(nologin|false|sync|shutdown|halt)$/ { all++; if ($3 >= 1000 && $3 < 65000) people++ } END { print all + 0 ", besides the system'"'"'s own " people + 0 }' /etc/passwd)"
@@ -243,21 +243,23 @@ if [ "$rules_how" = none ]; then
 else
   fact "$rules_how" "ufw's rules (what, protocol, port, from)" "$(say "$RULES" | sed -E 's/ (anyone|named-addresses)$/ from \1/; s/named-addresses/named addresses/' | join ';' | some)"
 fi
-while read -r port scope; do
-  case "$scope" in any|public) ;; *) continue ;; esac
-  if [ "$ufw" != yes ]; then verdict="yes, ufw is off"
-  elif [ "$rules_how" = none ]; then verdict="can't tell without ufw's rules"
-  else verdict="$(say "$RULES" | awk -v port="$port" '
-    ($1 == "allow" || $1 == "limit") && ($2 == "tcp" || $2 == "any") {
-      hit = ($3 == "any"); count = split($3, parts, ",")
-      for (i = 1; i <= count; i++) { if (parts[i] == port) hit = 1; if (split(parts[i], ends, ":") == 2 && port + 0 >= ends[1] + 0 && port + 0 <= ends[2] + 0) hit = 1 }
-      if (hit && $4 == "anyone") anyone = 1; else if (hit) named = 1
-    }
-    END { print (anyone ? "yes" : (named ? "only named addresses" : "no")) }')"
-  fi
-  if [ "$rules_how" = none ] && [ "$ufw" = yes ]; then say "  TCP $port listens on $scope address(es); ufw lets anyone reach it: $verdict"
-  else fact "$([ "$rules_how" = root ] && echo root || echo file)" "TCP $port listens on $scope address(es); ufw lets anyone reach it" "$verdict"; fi
-done < <(listening t)
+beyond="$(listening t | awk '$2 == "any" || $2 == "public" { print $1 }' | sort -un)"
+if [ "$ufw" = yes ] && [ "$rules_how" = none ]; then
+  say "  TCP ports listening beyond this server: $(say "$beyond" | join | some); which of them ufw lets anyone reach: can't tell without its rules"
+else
+  for port in $beyond; do
+    if [ "$ufw" != yes ]; then verdict="yes, ufw is off"
+    else verdict="$(say "$RULES" | awk -v port="$port" '
+      ($1 == "allow" || $1 == "limit") && ($2 == "tcp" || $2 == "any") {
+        hit = ($3 == "any"); count = split($3, parts, ",")
+        for (i = 1; i <= count; i++) { if (parts[i] == port) hit = 1; if (split(parts[i], ends, ":") == 2 && port + 0 >= ends[1] + 0 && port + 0 <= ends[2] + 0) hit = 1 }
+        if (hit && $4 == "anyone") anyone = 1; else if (hit) named = 1
+      }
+      END { print (anyone ? "yes" : (named ? "only named addresses" : "no")) }')"
+    fi
+    fact "$([ "$rules_how" = root ] && echo root || echo file)" "TCP $port listens beyond this server; ufw lets anyone reach it" "$verdict"
+  done
+fi
 fact file "UDP ports it listens on (port and where bound)" "$(listening u | join ';' | some)"
 if [ "$ROOT" = yes ]; then
   fact root "which program listens on each TCP port" "$(asroot ss -H -tlnp | awk '{ port = $4; sub(/.*:/, "", port); name = "?"; if ($0 ~ /users:\(\("/) { name = $0; sub(/.*users:\(\("/, "", name); sub(/".*/, "", name) } print port, name }' | sort -u | sort -k1,1n | join ';')"
@@ -314,7 +316,18 @@ fi
 
 say
 say "== 4. Certificates on the server (SkyLock today: only those on the addresses it checks from outside)"
-nginx_says() { grep -RhoE "^[[:space:]]*$1[[:space:]]+[^;]+" /etc/nginx/nginx.conf /etc/nginx/conf.d /etc/nginx/sites-enabled 2>/dev/null | awk '{ print $2 }' | sort -u; }
+# nginx's settings as it reads them: a file and every file that includes, four deep. Forge keeps a site's rules in several.
+nginx_reads() {
+  local file="$1" depth="${2:-0}" glob included
+  cat "$file" 2>/dev/null
+  [ "$depth" -lt 4 ] || return 0
+  grep -oE '^[[:space:]]*include[[:space:]]+[^;]+' "$file" 2>/dev/null | awk '{ print $2 }' | while read -r glob; do
+    case "$glob" in (/*) ;; (*) glob="/etc/nginx/$glob" ;; esac
+    for included in $glob; do [ -f "$included" ] && nginx_reads "$included" $(( depth + 1 )); done
+  done
+}
+NGINX_ALL="$(nginx_reads /etc/nginx/nginx.conf)"
+nginx_says() { grep -oE "^[[:space:]]*$1[[:space:]]+[^;]+" <<<"$NGINX_ALL" | awk '{ print $2 }' | sort -u; }
 while read -r certificate; do
   [ -n "$certificate" ] || continue
   if [ ! -r "$certificate" ]; then say "  a certificate this user can't read"; continue; fi
@@ -334,29 +347,35 @@ fact file "private keys nginx uses" "$total; every user on the server can read $
 
 say
 say "== 5. nginx and each site (SkyLock today: nginx's version; headers and HTTPS as a browser sees them)"
-nginx_all="$(cat /etc/nginx/nginx.conf /etc/nginx/conf.d/*.conf /etc/nginx/sites-enabled/* 2>/dev/null)"
-fact file "server_tokens (off hides nginx's version)" "$(grep -oE '^[[:space:]]*server_tokens[[:space:]]+[a-z]+' <<<"$nginx_all" | awk '{ print $2 }' | sort -u | join | grep . || echo 'not set (on)')"
-tls_versions() { grep -ohE '^[[:space:]]*ssl_protocols[^;]+' "$@" 2>/dev/null | awk '{ $1 = ""; print }' | tr ' ' '\n' | grep . | sort -u | join ' '; }
-fact file "TLS versions nginx accepts where a site doesn't say" "$(tls_versions /etc/nginx/nginx.conf /etc/nginx/conf.d/*.conf | some 'not set (1.2 and 1.3)')"
+fact file "server_tokens (off hides nginx's version)" "$(grep -oE '^[[:space:]]*server_tokens[[:space:]]+[a-z]+' <<<"$NGINX_ALL" | awk '{ print $2 }' | sort -u | join | some 'not set (on)')"
+tls_versions() { grep -oE '^[[:space:]]*ssl_protocols[^;]+' | awk '{ $1 = ""; print }' | tr ' ' '\n' | grep . | sort -u | join ' '; }
+fact file "TLS versions nginx accepts where a site doesn't say" "$(cat /etc/nginx/nginx.conf /etc/nginx/conf.d/*.conf 2>/dev/null | tls_versions | some 'not set (1.2 and 1.3)')"
 SITES=()
 for conf in /etc/nginx/sites-enabled/*; do
   [ -r "$conf" ] || continue
-  name="$(awk '$1 == "server_name" { for (i = 2; i <= NF; i++) { n = $i; sub(/;$/, "", n); if (n != "" && n != "_" && n !~ /^[*~]/) { print n; exit } } }' "$conf")"
-  root="$(awk '$1 == "root" { r = $2; sub(/;$/, "", r); print r; exit }' "$conf")"
+  text="$(nginx_reads "$conf")"
+  name="$(awk '$1 == "server_name" { for (i = 2; i <= NF; i++) { n = $i; sub(/;$/, "", n); if (n != "" && n != "_" && n !~ /^[*~]/) { print n; exit } } }' <<<"$text")"
+  root="$(awk '$1 == "root" { r = $2; sub(/;$/, "", r); print r; exit }' <<<"$text")"
   if [ -n "$name" ] && [ -n "$root" ]; then SITES+=("$name|$root|$conf"); fi
 done
 say "  sites: ${#SITES[@]}$([ "${#SITES[@]}" -gt 15 ] && echo ' (the first 15 are asked)')"
+# The same answer as a made-up address gets is the app's own page, not the file: same status, same kind, about the same size.
+alike() { local a=($1) b=($2); [ "${a[0]:-}" = "${b[0]:-}" ] && [ "${a[*]:2}" = "${b[*]:2}" ] && [ $(( ${a[1]:-0} - ${b[1]:-0} )) -lt 100 ] && [ $(( ${b[1]:-0} - ${a[1]:-0} )) -lt 100 ]; }
 for site in "${SITES[@]:0:15}"; do
   IFS='|' read -r name root conf <<<"$site"
+  text="$(nginx_reads "$conf")"
   say "  -- $name"
-  fact file "hides dot files (.env, .git) from visitors" "$(yn grep -qE 'location[[:space:]]+~\*?[[:space:]]+/\\\.' "$conf")"
-  fact file "TLS versions it accepts" "$(tls_versions "$conf" | some "nginx's own, above")"
-  fact file "sends Strict-Transport-Security from nginx" "$(yn grep -qiE 'add_header[[:space:]]+Strict-Transport-Security' "$conf")"
-  if grep -qE 'listen[^;]*443' "$conf"; then scheme=https; port=443; else scheme=http; port=80; fi
-  get() { curl -sk -o /dev/null -w '%{http_code}' --max-time 6 --resolve "$name:$port:127.0.0.1" "$scheme://$name$1" 2>/dev/null; true; }
-  answers=""
-  for path in /.env /.git/HEAD /composer.json /storage/logs/laravel.log /vendor/composer/installed.json /phpinfo.php /telescope /horizon /pulse; do answers+="$path $(get "$path"), "; done
-  fact tool "what a request over loopback gets" "${answers%, }; a made-up address gets $(get "/unasked-$RANDOM$RANDOM")"
+  fact file "hides dot files (.env, .git) from visitors" "$(yn grep -qE 'location[[:space:]]+~\*?[[:space:]]+/\\\.' <<<"$text")"
+  fact file "TLS versions it accepts" "$(tls_versions <<<"$text" | some "nginx's own, above")"
+  fact file "sends Strict-Transport-Security from nginx" "$(yn grep -qiE 'add_header[[:space:]]+Strict-Transport-Security' <<<"$text")"
+  if grep -qE 'listen[^;]*443' <<<"$text"; then scheme=https; port=443; else scheme=http; port=80; fi
+  get() { curl -sk -o /dev/null -w '%{http_code} %{size_download} %{content_type}' --max-time 6 --resolve "$name:$port:127.0.0.1" "$scheme://$name$1" 2>/dev/null; true; }
+  madeup="$(get "/unasked-$RANDOM$RANDOM")"; own=""; same=""
+  for asked in /.env /.git/HEAD /composer.json /storage/logs/laravel.log /vendor/composer/installed.json /phpinfo.php /telescope /horizon /pulse; do
+    answer="$(get "$asked")"
+    if alike "$answer" "$madeup"; then same+="$asked, "; else own+="$asked ${answer%% *}, "; fi
+  done
+  fact tool "what a request over loopback gets" "an answer of its own: ${own:-none, }the same as a made-up address (${madeup%% *}): ${same:-none, }" | sed 's/, \(the same as\)/; \1/; s/,   \[tool\]$/  [tool]/'
 done
 
 say
@@ -391,14 +410,26 @@ done
 say
 say "== 7. Each Laravel app, asked on the server (SkyLock today: versions, debug, the checks in the minute report, the deployed commit)"
 mine="$(ps -u "$me" -o pid=,etimes=,args= 2>/dev/null)"
+# Two sites can serve one app (Forge gives a site an address of its own beside the real one): it's asked once.
+APPS=()
 for site in "${SITES[@]:0:15}"; do
   IFS='|' read -r name root conf <<<"$site"
   [ "${root##*/}" = public ] || continue
   shown="${root%/public}"; dir="$(readlink -f "$shown" 2>/dev/null)"
   [ -e "$dir/artisan" ] || continue
-  say "  -- $name"
+  known=no
+  for i in "${!APPS[@]}"; do
+    if [ "${APPS[$i]%%|*}" = "$dir" ]; then APPS[$i]="${APPS[$i]}, $name"; known=yes; fi
+  done
+  [ "$known" = no ] && APPS+=("$dir|$shown|$conf|$name")
+done
+RUNNERS='queue:work|queue:listen|horizon|reverb:start|octane:start|pulse:check|pulse:work|schedule:work|nightwatch:agent|inertia:start-ssr'
+for app in "${APPS[@]}"; do
+  IFS='|' read -r dir shown conf names <<<"$app"
+  base="${shown%/current}"   # where each deploy gets a folder of its own, the site's folder holds them all
+  say "  -- $names"
   if [ ! -r "$dir/artisan" ]; then say "     can't be read as $me (a site with a user of its own?)"; continue; fi
-  php="$(grep -ohE 'php[0-9.]+-fpm\.sock' "$conf" | head -1 | sed 's/-fpm\.sock//')"; php="$(command -v "${php:-php}" || command -v php)"
+  php="$(nginx_reads "$conf" | grep -oE 'php[0-9.]+-fpm\.sock' | head -1 | sed 's/-fpm\.sock//')"; php="$(command -v "${php:-php}" || command -v php)"
   fact file "its .env can be read by" "$(readers "$dir/.env")"
   fact file "other environment files beside it (.env.backup and the like)" "$(find "$dir" -maxdepth 1 -name '.env*' ! -name .env ! -name .env.example 2>/dev/null | wc -l)"
   [ -e "$dir/auth.json" ] && fact file "Composer sign-in file (auth.json) can be read by" "$(readers "$dir/auth.json")"
@@ -416,9 +447,22 @@ for site in "${SITES[@]:0:15}"; do
   fi
   if GIT_OPTIONAL_LOCKS=0 git -C "$dir" rev-parse --git-dir >/dev/null 2>&1; then
     url="$(git -C "$dir" config --get remote.origin.url 2>/dev/null)"
-    fact file "its git remote carries a sign-in in the address" "$([[ "$url" =~ ^https?://[^/@]+@ ]] && echo yes || echo no)"
+    if [[ "$url" =~ ^https?://([^/@]+)@ ]]; then
+      secret="${BASH_REMATCH[1]##*:}"
+      case "$secret" in
+        ghs_*) kind="a GitHub App's token, which lasts an hour" ;;
+        ghp_*|github_pat_*) kind="a personal GitHub token, which lasts until it's revoked" ;;
+        gho_*|ghu_*) kind="a GitHub sign-in token" ;;
+        glpat-*) kind="a GitLab personal token" ;;
+        *) kind="of a kind this doesn't know" ;;
+      esac
+      fact file "its git remote carries a sign-in in the address" "yes, $kind; .git/config can be read by $(readers "$(git -C "$dir" rev-parse --absolute-git-dir 2>/dev/null)/config")"
+    else
+      fact file "its git remote carries a sign-in in the address" no
+    fi
     status="$(GIT_OPTIONAL_LOCKS=0 timeout 40 git -C "$dir" status --porcelain 2>/dev/null)"
-    fact tool "files changed on the server since the deploy (git)" "$(say "$status" | grep -cE '^.?[MADRC]'), and files git doesn't know $(say "$status" | grep -c '^??')"
+    numstat="$(GIT_OPTIONAL_LOCKS=0 timeout 40 git -C "$dir" diff HEAD --numstat 2>/dev/null)"
+    fact tool "files changed on the server since the deploy (git)" "$(say "$status" | grep -cE '^.?[MADRC]'): their contents $(say "$numstat" | awk -F'\t' 'NF && !($1 == 0 && $2 == 0)' | wc -l), only who may read or run them $(say "$numstat" | awk -F'\t' 'NF && $1 == 0 && $2 == 0' | wc -l); by top folder: $(say "$numstat" | awk -F'\t' 'NF { top = $3; if (top ~ /\//) sub(/\/.*/, "/", top); else top = "(the top)"; n[top]++ } END { for (t in n) printf "%s%s x%s", (i++ ? ", " : ""), t, n[t] }' | some); files git doesn't know $(say "$status" | grep -c '^??')"
   else
     fact file "a git checkout" no
   fi
@@ -430,14 +474,25 @@ for site in "${SITES[@]:0:15}"; do
   (cd "$dir" && timeout 60 "$php" -r "$ASK_APP" -- "$dir" 2>/dev/null) | while IFS='|' read -r how label value; do
     case "$how" in app|file|tool) fact "$how" "$label" "$value" ;; esac
   done
-  fact tool "its scheduler is in $me's crontab" "$(crontab -l 2>/dev/null | grep -v '^[[:space:]]*#' | grep -F "$shown" | grep -c 'schedule:run')"
-  # Workers: this user's long-running artisan commands whose working folder is this app. A word from a fixed list, never the command.
+  found=""
+  crontab -l 2>/dev/null | grep -v '^[[:space:]]*#' | grep -F "$base" | grep -q 'schedule:run' && found+="$me's crontab, "
+  cat /etc/crontab /etc/cron.d/* 2>/dev/null | grep -v '^[[:space:]]*#' | grep -F "$base" | grep -q 'schedule:run' && found+="/etc/crontab or /etc/cron.d, "
+  asroot crontab -l | grep -v '^[[:space:]]*#' | grep -F "$base" | grep -q 'schedule:run' && found+="root's crontab, "
+  grep -lF "$base" /etc/supervisor/conf.d/*.conf 2>/dev/null | xargs -r grep -l 'schedule:work' >/dev/null 2>&1 && found+="supervisor, "
+  if [ -n "$found" ]; then fact tool "what runs its scheduler" "${found%, }"; else fact tool "what runs its scheduler" "nothing this user can see$([ "$ROOT" = yes ] || echo " (root's crontab is where it hasn't looked)")"; fi
+  # Workers: this user's long-running artisan commands whose working folder is this app, or an older deploy of it. A word from a fixed list, never the command.
   deployed="$( { [ -L "$shown" ] && stat -c %Y "$shown"; } || changed "$dir/.git/logs/HEAD" || echo 0)"
-  workers="$(say "$mine" | awk '$0 ~ /artisan[[:space:]]+(queue:work|queue:listen|horizon|reverb:start|octane:start|pulse:check|pulse:work|schedule:work|nightwatch:agent)/ { kind = $0; sub(/.*artisan[[:space:]]+/, "", kind); sub(/[[:space:]].*/, "", kind); print $1, $2, kind }' | while read -r id up kind; do
-    case "$(readlink "/proc/$id/cwd" 2>/dev/null)" in ("$dir"|"$dir"/*|"$shown"|"$shown"/*) say "$kind $up $([ "$deployed" -gt 0 ] && [ $(( now - up )) -lt "$deployed" ] && echo old || echo new)" ;; esac
+  workers="$(say "$mine" | awk -v runners="$RUNNERS" '$0 ~ ("artisan[[:space:]]+(" runners ")") { kind = $0; sub(/.*artisan[[:space:]]+/, "", kind); sub(/[[:space:]].*/, "", kind); print $1, $2, kind }' | while read -r id up kind; do
+    case "$(readlink "/proc/$id/cwd" 2>/dev/null)" in
+      ("$dir"|"$dir"/*) say "$kind $up $([ "$deployed" -gt 0 ] && [ $(( now - up )) -lt "$deployed" ] && echo old || echo new)" ;;
+      ("$base"|"$base"/*) say "$kind $up $([ "$base" != "$shown" ] && echo old || echo new)" ;;
+    esac
   done)"
-  fact app "workers running (each could say when it started)" "$(say "$workers" | awk 'NF { n[$1]++; if (!($1 in least) || $2 < least[$1]) least[$1] = $2; if ($3 == "old") old++ } END { for (k in n) out = out (out ? ", " : "") k " x" n[k] " (the youngest up " int(least[k] / 60) " min)"; print (out ? out : "none") "; started before the last deploy and still running its code: " old + 0 }')"
-  fact file "programs supervisor keeps running for it" "$(grep -lF "$shown" /etc/supervisor/conf.d/*.conf 2>/dev/null | wc -l)"
+  fact app "workers running (each could say when it started)" "$(say "$workers" | awk 'NF { n[$1]++; if (!($1 in least) || $2 < least[$1]) least[$1] = $2; if ($3 == "old") old++ } END { for (k in n) out = out (out ? ", " : "") k " x" n[k] " (the youngest up " int(least[k] / 60) " min)"; print (out ? out : "none") "; still running code from before the last deploy: " old + 0 }')"
+  fact file "programs supervisor keeps running for it" "$(grep -lF "$base" /etc/supervisor/conf.d/*.conf 2>/dev/null | while read -r program; do
+    kind="$(sed -nE "s/^command[[:space:]]*=.*artisan[[:space:]]+($RUNNERS).*/\1/p" "$program" | head -1)"
+    say "${kind:-something else} x$(sed -nE 's/^numprocs[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' "$program" | head -1 | some 1)"
+  done | join | some)"
 done
 
 say
@@ -454,11 +509,16 @@ say
 say "== 9. Room and health (SkyLock today: the app's disk, as a percentage)"
 df -P -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null | awk 'NR > 1 { print $6, $5 }' | while read -r mount used; do
   fact app "disk at $mount" "$used used"
-  fact tool "file slots (inodes) at $mount" "$(df -Pi "$mount" 2>/dev/null | awk 'NR == 2 { print $5 }') used"
+  slots="$(df -Pi "$mount" 2>/dev/null | awk 'NR == 2 { print $5 }')"
+  [ "$slots" != - ] && fact tool "file slots (inodes) at $mount" "$slots used"
 done
 fact file "memory" "$(awk '/^MemTotal:/ { total = $2 } /^MemAvailable:/ { free = $2 } /^SwapTotal:/ { swap = $2 } /^SwapFree:/ { swapfree = $2 } END { printf "%d MB, %d%% free; swap %d MB, %d MB of it used", total / 1024, free * 100 / total, swap / 1024, (swap - swapfree) / 1024 }' /proc/meminfo)"
 fact file "load over 15 minutes, against its processors" "$(cut -d' ' -f3 /proc/loadavg) on $(grep -c '^processor' /proc/cpuinfo)"
 fact file "processes the kernel killed for want of memory since it started" "$(awk '$1 == "oom_kill" { print $2; found = 1 } END { if (!found) print "unknown" }' /proc/vmstat)"
+if [ "$(awk '$1 == "oom_kill" { print $2 }' /proc/vmstat 2>/dev/null || echo 0)" != 0 ]; then
+  if [ "$ROOT" = yes ]; then fact root "what it killed, as far back as the journal goes" "$(asroot journalctl -k --no-pager | sed -n 's/.*Killed process [0-9]* (\([^)]*\)).*/\1/p' | sort | uniq -c | awk '{ printf "%s%s x%s", sep, $2, $1; sep = ", " }' | some 'no longer in the journal')"
+  else hidden "which programs the kernel killed for want of memory"; fi
+fi
 [ -r /proc/pressure/memory ] && fact file "share of the last 5 minutes something waited on memory" "$(sed -n 's/^some.*avg300=\([0-9.]*\).*/\1%/p' /proc/pressure/memory)"
 fact file "clock kept in step (systemd-timesyncd)" "$(yn test -e /run/systemd/timesync/synchronized); what timedatectl says: $(timedatectl show -p NTPSynchronized --value 2>/dev/null | grep . || echo "couldn't ask")"
 fact file "the server's time zone" "$(cat /etc/timezone 2>/dev/null || echo unknown)"
@@ -491,7 +551,7 @@ apt-get indextargets --format '$(REPO_URI) $(RELEASE)' 2>/dev/null | sort -u | w
   [ -n "$address" ] || continue
   shown="${address#*://}"; shown="${shown#*@}"
   case "$address" in *@*) fact file "source ${shown%/} $release" "signs in, so it isn't fetched"; continue ;; esac
-  name="${shown//\//_}"; copy="/var/lib/apt/lists/${name}dists_${release}_InRelease"; [ -e "$copy" ] || copy="${copy%InRelease}Release"
+  name="${shown//_/%5f}"; name="${name//\//_}"; copy="/var/lib/apt/lists/${name}dists_${release}_InRelease"; [ -e "$copy" ] || copy="${copy%InRelease}Release"
   [ -r "$copy" ] || { fact file "source ${shown%/} $release" "this server has no copy of its release file"; continue; }
   theirs="$(curl -fsSL --max-time 12 "${address}dists/${release}/InRelease" 2>/dev/null || curl -fsSL --max-time 12 "${address}dists/${release}/Release" 2>/dev/null)"
   had="$(date -u -d "$(field Date < "$copy")" +%s 2>/dev/null || echo 0)"; has="$(date -u -d "$(field Date <<<"$theirs")" +%s 2>/dev/null || echo 0)"
@@ -499,9 +559,13 @@ apt-get indextargets --format '$(REPO_URI) $(RELEASE)' 2>/dev/null | sort -u | w
   fact tool "source ${shown%/} $release" "this server's copy is from $(day "$had"); $(if [ "$has" -eq 0 ]; then echo "the source couldn't be asked"; elif [ "$has" -gt "$had" ]; then echo "the source has published since: its copy is $(now="$has" ago "$had") newer"; else echo 'the same as the source'; fi)$([ -n "$renamed" ] && echo "; it calls itself something else now (${renamed% }), which apt refuses until someone accepts it")"
 done
 if command -v pro >/dev/null 2>&1; then
-  fact tool "packages by who patches them (pro security-status)" "$(timeout 90 pro security-status --format json 2>/dev/null | python3 -c 'import json, sys
+  pro_says="$(timeout 90 pro security-status --format json 2>/dev/null)"
+  fact tool "packages by who patches them (pro security-status)" "$(python3 -c 'import json, sys
 s = json.load(sys.stdin)["summary"]
-print(", ".join(k[4:].replace("_", " ") + " " + str(v) for k, v in s.items() if k.startswith("num_")))' 2>/dev/null || echo "couldn't ask")"
+print(", ".join(k[4:].replace("_", " ") + " " + str(v) for k, v in s.items() if k.startswith("num_")))' <<<"$pro_says" 2>/dev/null || echo "couldn't ask")"
+  fact tool "installed packages with a fix only Ubuntu Pro has" "$(python3 -c 'import json, sys
+names = sorted({p["package"] for p in json.load(sys.stdin).get("packages", []) if p.get("service_name") in ("esm-apps", "esm-infra")})
+print(", ".join(names) if names else "none")' <<<"$pro_says" 2>/dev/null || echo "couldn't ask")"
 fi
 
 say
@@ -522,8 +586,8 @@ fi
 say
 say "== 12. Backups (SkyLock today: blind). Evidence only: nothing on a server shows a backup can be restored"
 fact tool "backup programs installed" "$(for tool in aws s3cmd rclone restic borg pgbackrest wal-g barman mysqldump pg_dump mydumper; do command -v "$tool" >/dev/null 2>&1 && echo "$tool"; done | join | grep . || echo none)"
-dumps="$(find "$HOME" /var/backups -xdev -maxdepth 4 \( -name node_modules -o -name vendor -o -name .git \) -prune -o -type f \( -name '*.sql' -o -name '*.sql.gz' -o -name '*.dump' -o -name '*.sql.zst' -o -name '*.bak' \) -printf '%T@\n' 2>/dev/null | sort -n)"
-fact file "database dumps lying in $me's home or /var/backups" "$(say "$dumps" | grep -c .)$([ -n "$dumps" ] && echo ", the newest $(ago "$(say "$dumps" | tail -1 | cut -d. -f1)") old")"
+dumps="$(find "$HOME" /var/backups -xdev -maxdepth 4 \( -name node_modules -o -name vendor -o -name .git \) -prune -o -type f \( -name '*.sql' -o -name '*.sql.gz' -o -name '*.dump' -o -name '*.sql.zst' -o -name '*.bak' \) -printf '%T@ %s\n' 2>/dev/null | sort -n)"
+fact file "database dumps lying in $me's home or /var/backups" "$(say "$dumps" | grep -c .)$([ -n "$dumps" ] && echo ", $(say "$dumps" | awk '{ bytes += $2 } END { printf "%d MB", bytes / 1048576 }') in all, the newest $(ago "$(say "$dumps" | tail -1 | cut -d. -f1)") old")"
 say "  the provider's snapshots, and Forge's own database backups: not on the server to see. Their APIs know."
 
 say
