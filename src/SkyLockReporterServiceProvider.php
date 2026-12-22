@@ -31,6 +31,8 @@ class SkyLockReporterServiceProvider extends ServiceProvider
         // One per process: it remembers what this scheduler run has sent.
         $this->app->singleton(TaskEvents::class);
         $this->app->singleton(QueuedOutcomes::class, fn ($app) => new QueuedOutcomes($app->make('cache.store'), $app->make(TaskEvents::class)));
+        // One per process: it knows which run the scheduler is waiting to hear from.
+        $this->app->singleton(CommandEndings::class);
         // One per process: it knows which task or job is running in it.
         $this->app->singleton(QueuedRuns::class, fn ($app) => new QueuedRuns($app->make(TaskEvents::class), $app->make(QueuedOutcomes::class), $app->make('cache.store')));
     }
@@ -52,6 +54,9 @@ class SkyLockReporterServiceProvider extends ServiceProvider
         if (! $this->app->make(SkyLockClient::class)->configured()) {
             return;
         }
+
+        // A command the scheduler runs says how it ended, where the scheduler can't see it.
+        CommandEndings::tell($this->app->make('events'));
 
         // The report every minute doubles as proof the scheduler is running.
         // It waits for this app's own second of the minute before it sends (--spread).
@@ -82,7 +87,11 @@ class SkyLockReporterServiceProvider extends ServiceProvider
         Events::listen(ScheduledTaskStarting::class, fn (ScheduledTaskStarting $event) => $this->task($event->task, 'starting'));
         Events::listen(ScheduledTaskFinished::class, fn (ScheduledTaskFinished $event) => $this->task($event->task, $this->failed($event->task) ? 'failed' : 'finished', (int) round($event->runtime * 1000), runEnded: true));
         Events::listen(ScheduledBackgroundTaskFinished::class, fn (ScheduledBackgroundTaskFinished $event) => $this->task($event->task, $this->failed($event->task) ? 'failed' : 'finished'));
-        Events::listen(ScheduledTaskFailed::class, fn (ScheduledTaskFailed $event) => $this->task($event->task, 'failed', runEnded: true));
+        Events::listen(ScheduledTaskFailed::class, function (ScheduledTaskFailed $event): void {
+            // Nothing is left waiting to hear from a task that never got to run its command.
+            $this->app->make(CommandEndings::class)->failed();
+            $this->task($event->task, 'failed', runEnded: true);
+        });
         Events::listen(ScheduledTaskSkipped::class, fn (ScheduledTaskSkipped $event) => $this->skipped($event->task));
 
         $this->followQueuedWork();
@@ -126,7 +135,9 @@ class SkyLockReporterServiceProvider extends ServiceProvider
 
     private function failed(Event $task): bool
     {
-        return $task->exitCode !== null && $task->exitCode !== 0;
+        $unseen = $this->app->make(CommandEndings::class)->failed();
+
+        return $unseen || ($task->exitCode !== null && $task->exitCode !== 0);
     }
 
     /**
@@ -142,6 +153,7 @@ class SkyLockReporterServiceProvider extends ServiceProvider
         $runs = $this->app->make(QueuedRuns::class);
         if ($event === 'starting') {
             $runs->taskStarting($task);
+            $this->app->make(CommandEndings::class)->follow($task);
         } elseif ($runEnded && $runs->taskFinished(failed: $event === 'failed')) {
             // All the task did was queue one job: that job reports the finish.
             return;

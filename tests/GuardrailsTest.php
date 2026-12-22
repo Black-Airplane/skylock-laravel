@@ -109,12 +109,18 @@ it('reads nothing of a web request, anywhere', function () {
         ->and(filesCalling(['server', 'header', 'headers', 'input', 'query', 'cookie', 'cookies', 'ip', 'ips', 'getContent', 'fullUrl', 'userAgent', 'bearerToken', 'session'], methods: true))->toBe([]);
 });
 
-it('reads the environment only to recognise a platform or a deploy, and config only through config()', function () {
-    expect(array_keys(filesCalling(['getenv'])))->toBe(['Stack.php'])
+it('reads the environment only to recognise a platform, a deploy or its own run of a task, and config only through config()', function () {
+    expect(array_keys(filesCalling(['getenv'])))->toBe(['CommandEndings.php', 'Stack.php'])
         ->and(filesCalling(['env']))->toBe([]);
 
     foreach (sourceTokens() as $path => $tokens) {
-        foreach ($tokens as $token) {
+        foreach ($tokens as $i => $token) {
+            // One variable is the reporter's own to set: which run of a task a process is (see CommandEndings).
+            if ($path === 'CommandEndings.php' && $token->text === '$_ENV') {
+                expect(implode('', array_map(fn (PhpToken $next): string => $next->text, array_slice($tokens, $i + 1, 5))))->toBe('[self::VARIABLE]');
+
+                continue;
+            }
             expect($token->is(T_VARIABLE) && in_array($token->text, ['$_ENV', '$_SERVER', '$_GET', '$_POST', '$_COOKIE', '$_REQUEST', '$_FILES', '$GLOBALS'], true))->toBeFalse("{$path} line {$token->line}: {$token->text}");
         }
     }
