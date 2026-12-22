@@ -173,6 +173,17 @@ The minute report waits for the app's own second of the minute (between 5 and 39
 
 The reporter notes events only while SkyLock says it takes batches, in its answer to every minute report. Against a SkyLock that doesn't, or where the file can't be written, events are sent straight away from the scheduler as before 0.6.
 
+### On Laravel Cloud
+
+There, Laravel's scheduler runs each command as `command 2>&1 | tee output`, so all it sees is that `tee` ended well: a command that fails every night reads as finished every morning. From 0.7.1 the command says how it ended instead:
+
+- As a command starts, the scheduler gives its process a random id, new for each run, in an environment variable (`SKYLOCK_TASK_RUN`), and opens an empty file named for it beside the reporter's others (`skylock-reporter.json.run-<id>`).
+- The reporter in the command's process notes the exit code in that file, and nothing else. The scheduler reads it when the command is over, and removes it. A command that was killed, ran out of memory or never got as far as Laravel said nothing, and has failed.
+- Only what SkyLock is told changes. The command runs as it did, and Laravel still takes the task to have ended well, so `onFailure()`, `emailOutputOnFailure()` and your error monitor don't hear of it there.
+- A command that ends itself with `exit()`, a task run with `exec()` or `user()`, and a command line that joins several commands are still reported as the scheduler has them.
+
+Everywhere else, and for background tasks, the scheduler sees the exit code itself and none of this happens.
+
 ### Queued jobs
 
 `Schedule::job(new NightlySync)` finishes the moment the job is queued, and the real work happens later on a queue worker, where it can fail or be killed for running too long without the scheduler knowing. So every job queued while a scheduled task runs carries the task's key in its payload, and so does every job those jobs queue, however far the work fans out.
@@ -214,7 +225,7 @@ php artisan vendor:publish --tag=skylock-reporter
 | `timeout` | 3 | Seconds a task event sent from the scheduler waits for SkyLock before giving up (the minute report waits ten) |
 | `nightwatch_sample_rate` | 0.01 | The share of minute reports Laravel Nightwatch records (`SKYLOCK_REPORTER_NIGHTWATCH_SAMPLE_RATE`) |
 
-Between minutes the reporter keeps a few things on the server, in `storage/framework/cache/skylock-reporter.json`: the schedule's hash and what the app runs on (the same facts it sends), whether SkyLock takes task events in batches, and, once SkyLock has revoked the token, a fingerprint of that token (a hash made for this file alone, not the token or anything SkyLock holds) and when to check again. Task events waiting to be sent are beside it (`.noted`, and `.kept` for what didn't get through). The files are readable only by the user the app runs as. It uses the app's cache only to check the cache works, and to note the web PHP.
+Between minutes the reporter keeps a few things on the server, in `storage/framework/cache/skylock-reporter.json`: the schedule's hash and what the app runs on (the same facts it sends), whether SkyLock takes task events in batches, and, once SkyLock has revoked the token, a fingerprint of that token (a hash made for this file alone, not the token or anything SkyLock holds) and when to check again. Task events waiting to be sent are beside it (`.noted`, and `.kept` for what didn't get through), and so, on Laravel Cloud, is how a scheduled command ended, while it runs (`.run-<id>`). The files are readable only by the user the app runs as. It uses the app's cache only to check the cache works, and to note the web PHP.
 
 ## With Laravel Nightwatch
 

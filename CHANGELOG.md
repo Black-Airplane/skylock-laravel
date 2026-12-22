@@ -18,7 +18,20 @@ What quietly stops a server patching itself, and four things about the app at wo
 - Read with the rest of what the app runs on: at most once an hour, and within a minute of a deploy. None of it is in the minute report.
 - CI holds the new facts against a real Ubuntu 22.04 and 24.04: apt's settings against `apt-config`, written each way apt allows; half-installed packages against `dpkg-query`, with one left unpacked; that apt puts every source's release file there again on a refresh; memory against the kernel's own files; real workers started, one from before a deploy, with arguments that must not leave; and the superuser select against a real PostgreSQL and MySQL, each with a superuser and an account of an app's own.
 - `tests/RealServer/server-unasked.sh` now says why apt couldn't refresh a source when the only line that says so is apt's "Failed to fetch". It threw that line away, so a source apt couldn't reach read as refreshed without complaint.
+- Has 0.7.1's fix for scheduled commands on Laravel Cloud, from the second beta.
 - Needs a SkyLock that knows the new keys to be shown. An older one takes the report and ignores them.
+
+## 0.7.1
+
+On Laravel Cloud, a scheduled command that failed is reported as failed. Until now every one read as finished.
+
+- **Why it was hidden:** on Laravel Cloud, Laravel's scheduler runs each command as `command 2>&1 | tee output`, and a pipe ends as its last program does. `tee` always ends well, so the scheduler, and the reporter with it, never saw a command's exit code. It's so on Laravel 11, 12 and 13.
+- **The command now says how it ended.** The scheduler gives its process a random id, new for each run, in one environment variable (`SKYLOCK_TASK_RUN`), and the reporter in that process notes the exit code under it in a file beside the reporter's others, gone as soon as it's read. A command that was killed, ran out of memory or never got as far as Laravel has failed too.
+- **Nothing else about the app changes.** The command runs exactly as it did, and Laravel still sees what it saw: `onFailure()`, `emailOutputOnFailure()` and your error monitor don't hear of these failures on Laravel Cloud. SkyLock does.
+- **What still can't be seen there:** a command that ends itself with `exit()`, a task run with `exec()` or as another user (`user()`), and a command line that joins several commands. Those are reported as the scheduler has them, as before.
+- **Expect to hear of tasks that were already failing.** The first run after updating is the first that can say so.
+- Anywhere but Laravel Cloud nothing changes: the scheduler sees the exit code itself.
+- Tested with Laravel's own scheduler running real processes, on each version of Laravel and PHP the reporter supports.
 
 ## 0.7.0
 

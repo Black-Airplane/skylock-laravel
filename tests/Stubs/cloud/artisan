@@ -1,0 +1,80 @@
+#!/usr/bin/env php
+<?php
+
+/*
+ * An app of its own for CommandEndingsTest: real processes, started by
+ * Laravel's real scheduler. It schedules the one command it's told to
+ * (TASK), and LARAVEL_CLOUD=1 makes Laravel run it the way it does there.
+ */
+
+use BlackAirplane\SkyLockReporter\LocalState;
+use BlackAirplane\SkyLockReporter\ScheduledTasks;
+use BlackAirplane\SkyLockReporter\SkyLockReporterServiceProvider;
+use Illuminate\Console\Scheduling\Schedule;
+use Illuminate\Contracts\Console\Kernel;
+use Illuminate\Support\Facades\Artisan;
+use Orchestra\Testbench\Foundation\Application;
+use Symfony\Component\Console\Input\ArgvInput;
+use Symfony\Component\Console\Output\ConsoleOutput;
+use Symfony\Component\Process\Process;
+
+require __DIR__.'/../../../vendor/autoload.php';
+
+define('ARTISAN_BINARY', __FILE__);
+LocalState::$path = getenv('STATE');
+
+if (getenv('BREAK_COMMANDS') && ! in_array('schedule:run', $argv, true)) {
+    throw new RuntimeException('Broken before Laravel starts');
+}
+
+$app = Application::create(options: ['extra' => ['providers' => [SkyLockReporterServiceProvider::class], 'dont-discover' => ['*']]]);
+
+Artisan::command('works', fn (): int => 0);
+Artisan::command('fails', fn (): int => 3);
+Artisan::command('throws', fn () => throw new RuntimeException('No'));
+Artisan::command('exits', function (): void {
+    exit(0);
+});
+Artisan::command('killed', function (): void {
+    // A command of its own that ended well doesn't speak for it.
+    (new Process([PHP_BINARY, ARTISAN_BINARY, 'works']))->mustRun();
+    posix_kill((int) getmypid(), 9);
+});
+Artisan::command('runs-out-of-memory', function (): void {
+    ini_set('memory_limit', (string) (memory_get_usage(true) + 4 * 1024 * 1024));
+    str_repeat('x', 512 * 1024 * 1024);
+});
+Artisan::command('works-around-a-failure', function (): int {
+    Artisan::call('fails');
+    (new Process([PHP_BINARY, ARTISAN_BINARY, 'fails']))->run();
+
+    return 0;
+});
+Artisan::command('fails-after-a-success', function (): int {
+    Artisan::call('works');
+    (new Process([PHP_BINARY, ARTISAN_BINARY, 'works']))->mustRun();
+
+    return 5;
+});
+
+$schedule = $app->make(Schedule::class);
+foreach ($schedule->events() as $event) {
+    if (ScheduledTasks::isOwn($event)) {
+        $event->skip(true);
+    }
+}
+$task = getenv('EXEC') ? $schedule->exec(getenv('EXEC')) : $schedule->command((string) getenv('TASK'));
+$task->everyMinute()->onSuccess(fn () => print("app: success\n"))->onFailure(fn () => print("app: failure\n"));
+if (getenv('LOCKED')) {
+    $task->skip(false)->withoutOverlapping = true;
+    $task->mutex->create($task);
+}
+if (getenv('AFTER')) {
+    $task->after(fn () => (new Process([PHP_BINARY, ARTISAN_BINARY, getenv('AFTER')]))->run());
+}
+
+$kernel = $app->make(Kernel::class);
+$status = $kernel->handle($input = new ArgvInput, new ConsoleOutput);
+$kernel->terminate($input, $status);
+
+exit($status);
