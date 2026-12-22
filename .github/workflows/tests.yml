@@ -129,7 +129,7 @@ jobs:
           codename="$(. /etc/os-release && echo "$VERSION_CODENAME")"
           curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo gpg --dearmor -o /usr/share/keyrings/pgdg.gpg
           echo "deb [signed-by=/usr/share/keyrings/pgdg.gpg] https://apt.postgresql.org/pub/repos/apt ${codename}-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
-          curl -fsSL https://packages.redis.io/gpg | sudo gpg --dearmor -o /usr/share/keyrings/redis.gpg
+          curl -fsSL https://packages.redis.io/keys/deb | sudo gpg --dearmor -o /usr/share/keyrings/redis.gpg
           echo "deb [signed-by=/usr/share/keyrings/redis.gpg] https://packages.redis.io/deb ${codename} main" | sudo tee /etc/apt/sources.list.d/redis.list
           sudo apt-get update -qq
           ls /var/lib/apt/lists | sed -E 's/_dists_.*//' | sort | uniq -c
