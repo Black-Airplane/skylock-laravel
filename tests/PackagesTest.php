@@ -99,6 +99,82 @@ it('names each installed package a public source carries, with where its version
     ]);
 });
 
+/**
+ * What Ubuntu's Pro client keeps on a server that doesn't have Ubuntu Pro:
+ * apt's lists for Pro's sources, in a folder of its own.
+ */
+function proOffers(string $suite, string $entries, string $origin = 'UbuntuESMApps', string $at = 'esm.ubuntu.com_apps_ubuntu'): void
+{
+    $lists = AptSources::PRO_LISTS;
+    serverFile("{$lists}/{$at}_dists_{$suite}_InRelease", "Origin: {$origin}\nLabel: {$origin}\nSuite: {$suite}\n");
+    serverFile("{$lists}/{$at}_dists_{$suite}_main_binary-amd64_Packages", $entries);
+}
+
+it('says what Ubuntu Pro has for the server’s packages when the server doesn’t have Pro, as a source it isn’t attached to', function () {
+    // "22 additional security updates can be applied with ESM Apps", at sign-in, on a server SkyLock read as up to date.
+    serverWithPackages();
+    proOffers('noble-apps-security', listEntry('curl', '8.5.0-2ubuntu10.6+esm1')."\n".listEntry('never-installed', '1.0-1+esm1'));
+    proOffers('noble-apps-updates', '');
+
+    $list = Packages::list();
+
+    expect($list['sources'])->toBe([
+        ['id' => 'pgdg', 'suite' => 'noble-pgdg', 'component' => 'main'],
+        ['id' => 'ubuntu-pro-apps', 'suite' => 'noble-apps-security', 'component' => 'main', 'unattached' => true],
+        ['id' => 'ubuntu-pro-apps', 'suite' => 'noble-apps-updates', 'component' => 'main', 'unattached' => true],
+        ['id' => 'ubuntu', 'suite' => 'noble-security', 'component' => 'main'],
+        ['id' => 'ubuntu', 'suite' => 'noble', 'component' => 'main'],
+    ])
+        ->and(array_column($list['packages'], null, 'name')['curl'])
+        ->toBe(['name' => 'curl', 'version' => '8.5.0-2ubuntu10.6', 'arch' => 'amd64', 'from' => [3], 'newer' => [['from' => 1, 'version' => '8.5.0-2ubuntu10.6+esm1']], 'held' => true])
+        // Nothing else about the list changes.
+        ->and(array_column($list['packages'], 'name'))->toBe(['adduser', 'curl', 'libc6', 'openssl', 'postgresql-17'])
+        ->and($list['unknownSources'])->toBe(0);
+});
+
+it('takes from that folder only what is Ubuntu Pro’s, and leaves it out whole when it can’t be read like the rest', function (Closure $server, bool $said) {
+    serverWithPackages();
+    proOffers('noble-apps-security', listEntry('curl', '8.5.0-2ubuntu10.6+esm1'));
+    $server($this->root.AptSources::PRO_LISTS);
+
+    $list = Packages::list();
+
+    expect(in_array('ubuntu-pro-apps', array_column($list['sources'], 'id'), true))->toBe($said)
+        // The rest of the list is sent as before.
+        ->and(array_column($list['packages'], 'name'))->toBe(['adduser', 'curl', 'libc6', 'openssl', 'postgresql-17'])
+        ->and($list['unknownSources'])->toBe(0)
+        ->and(json_encode($list))->not->toContain('sentinel');
+})->with([
+    'as the Pro client leaves it' => [fn (string $lists) => null, true],
+    'another source’s list is there too' => [fn (string $lists) => proOffers('noble', listEntry('curl', '9.9-sentinel1'), 'Sentinel', 'apt.sentinel-client.example_ubuntu'), true],
+    'a list that says it’s Pro’s from somewhere else' => [function (string $lists) {
+        unlink($lists.'/esm.ubuntu.com_apps_ubuntu_dists_noble-apps-security_main_binary-amd64_Packages');
+        proOffers('noble-apps-security', listEntry('curl', '9.9-sentinel1'), 'UbuntuESMApps', 'apt.sentinel-client.example_ubuntu');
+    }, false],
+    'its release file says it’s something else' => [fn (string $lists) => file_put_contents($lists.'/esm.ubuntu.com_apps_ubuntu_dists_noble-apps-security_InRelease', "Origin: Sentinel\n"), false],
+    'one of its lists is compressed' => [fn (string $lists) => file_put_contents($lists.'/esm.ubuntu.com_apps_ubuntu_dists_noble-apps-updates_main_binary-amd64_Packages.xz', 'compressed'), false],
+    'one of its lists can’t be read' => [fn (string $lists) => chmod($lists.'/esm.ubuntu.com_apps_ubuntu_dists_noble-apps-security_main_binary-amd64_Packages', 0000), false],
+]);
+
+it('lists Ubuntu Pro once on a server that has it, from apt’s own lists', function () {
+    serverWithPackages();
+    packageSource('esm.ubuntu.com_apps_ubuntu', 'noble-apps-security', 'main', 'UbuntuESMApps', listEntry('curl', '8.5.0-2ubuntu10.6+esm1'));
+    // The Pro client's own copy, left from before the server was attached.
+    proOffers('noble-apps-security', listEntry('curl', '8.5.0-2ubuntu10.6+esm1'));
+
+    expect(array_values(array_filter(Packages::list()['sources'], fn (array $source): bool => $source['id'] === 'ubuntu-pro-apps')))
+        ->toBe([['id' => 'ubuntu-pro-apps', 'suite' => 'noble-apps-security', 'component' => 'main']]);
+});
+
+it('builds the list again when what Ubuntu Pro offers changes', function () {
+    linuxOnly();
+    serverWithPackages();
+    $before = Packages::fingerprint();
+    proOffers('noble-apps-security', listEntry('curl', '8.5.0-2ubuntu10.6+esm1'));
+
+    expect(Packages::fingerprint())->not->toBe($before);
+});
+
 it('counts what isn’t public and never names it: a package, a source, a version', function () {
     serverWithPackages();
     installed(

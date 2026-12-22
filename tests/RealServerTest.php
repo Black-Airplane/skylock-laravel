@@ -141,8 +141,16 @@ function differencesFromApt(array $list, array $apt): array
         return $id === false ? null : ($position["{$id}|{$named['suite']}|{$named['component']}"] ?? -1);
     };
 
+    // What Ubuntu Pro offers a server that isn't attached to it isn't in apt's own account: that's held against the
+    // Pro client's, in a test of its own.
+    $attached = fn (int|array $place): bool => ! isset($list['sources'][is_array($place) ? $place['from'] : $place]['unattached']);
     $mine = [];
     foreach ($list['packages'] as $package) {
+        $package['from'] = array_values(array_filter($package['from'], $attached));
+        $package['newer'] = array_values(array_filter($package['newer'] ?? [], $attached));
+        if ($package['newer'] === []) {
+            unset($package['newer']);
+        }
         $mine[$package['name'].':'.$package['arch']] = $package;
     }
 
@@ -247,6 +255,27 @@ it('lists every installed package as apt has it: where its version is, and whatâ
         // The programs CI installed from Ubuntu's archive, with a newer build waiting in a source nothing installs from.
         ->and($rows->contains(fn (array $package): bool => collect($package['newer'] ?? [])->contains(fn (array $newer): bool => in_array($list['sources'][$newer['from']]['id'], ['pgdg', 'redis'], true))))->toBeTrue()
         ->and(strlen((string) json_encode($list)))->toBeLessThan(500_000);
+});
+
+it('finds the fixes only Ubuntu Pro has for this server, as Ubuntuâ€™s own Pro client counts them', function () {
+    // The Pro client keeps what Pro offers on a server that isn't attached, and says so at sign-in ("22 additional
+    // security updates can be applied with ESM Apps"). CI installs ImageMagick, which has had such fixes for years.
+    exec('pro security-status --format json 2>/dev/null', $output, $code);
+    expect($code)->toBe(0);
+    $pro = json_decode(implode("\n", $output), true, flags: JSON_THROW_ON_ERROR);
+    expect($pro['summary']['ua']['attached'])->toBeFalse();
+    $offered = collect($pro['packages'])->where('status', 'pending_attach')->pluck('version', 'package')->sortKeys()->all();
+
+    $list = reporterLists();
+    $mine = collect($list['packages'])
+        ->mapWithKeys(fn (array $package): array => [$package['name'] => collect($package['newer'] ?? [])->first(fn (array $newer): bool => ($list['sources'][$newer['from']]['unattached'] ?? false)
+            && str_ends_with($list['sources'][$newer['from']]['suite'], '-security'))['version'] ?? null])
+        ->filter()->sortKeys()->all();
+    fwrite(STDERR, sprintf("\nOnly with Ubuntu Pro: %d packages (%s). Its sources: %s.\n", count($mine), implode(', ', array_slice(array_keys($mine), 0, 8)), collect($list['sources'])->where('unattached', true)->pluck('suite')->implode(', ')));
+
+    expect($offered)->not->toBe([])
+        ->and($mine)->toBe($offered)
+        ->and(collect($list['sources'])->where('unattached', true)->pluck('id')->unique()->values()->all())->each->toBeIn(AptSources::PRO);
 });
 
 it('lists them as apt does once some packages are behind', function () {

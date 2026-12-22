@@ -25,6 +25,19 @@ final class AptSources
     public const LISTS = '/var/lib/apt/lists';
 
     /**
+     * Where Ubuntu's own Pro client keeps what Ubuntu Pro offers a server
+     * that isn't attached to it: apt's lists again, in a folder of their
+     * own, refreshed with the rest. It's where the sign-in message gets "22
+     * additional security updates can be applied with ESM Apps". Checked on
+     * a real Ubuntu 24.04. A server that has Pro keeps those lists with
+     * apt's others, and nothing here.
+     */
+    public const PRO_LISTS = '/var/lib/ubuntu-advantage/apt-esm/var/lib/apt/lists';
+
+    /** Ubuntu Pro's sources, which are the only ones that folder holds. */
+    public const PRO = ['ubuntu-pro-infra', 'ubuntu-pro-apps'];
+
+    /**
      * Each source's id, where it is (its host and path as apt writes them
      * into a list's file name, `/` as `_`), and the `Origin` its release
      * file gives.
@@ -144,14 +157,14 @@ final class AptSources
      * its release file says it's something else. The release file is only
      * opened for a host and path the table has.
      */
-    public static function id(string $at, string $suite): ?string
+    public static function id(string $at, string $suite, string $lists = self::LISTS): ?string
     {
         foreach (self::SOURCES as $id => $source) {
             if (preg_match($source['at'], $at) !== 1) {
                 continue;
             }
 
-            $release = ServerFiles::read(self::LISTS."/{$at}_dists_{$suite}_InRelease") ?? ServerFiles::read(self::LISTS."/{$at}_dists_{$suite}_Release");
+            $release = ServerFiles::read("{$lists}/{$at}_dists_{$suite}_InRelease") ?? ServerFiles::read("{$lists}/{$at}_dists_{$suite}_Release");
 
             // nginx.org ends its lines the way Windows does.
             return preg_match('/^Origin: (.+?)[ \r]*$/m', (string) $release, $origin) === 1 && in_array($origin[1], $source['origin'], true) ? $id : null;
