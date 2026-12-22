@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.1
+
+On Laravel Cloud, a scheduled command that failed is reported as failed. Until now every one read as finished.
+
+- **Why it was hidden:** on Laravel Cloud, Laravel's scheduler runs each command as `command 2>&1 | tee output`, and a pipe ends as its last program does. `tee` always ends well, so the scheduler, and the reporter with it, never saw a command's exit code. It's so on Laravel 11, 12 and 13.
+- **The command now says how it ended.** The scheduler gives its process a random id, new for each run, in one environment variable (`SKYLOCK_TASK_RUN`), and the reporter in that process notes the exit code under it in a file beside the reporter's others, gone as soon as it's read. A command that was killed, ran out of memory or never got as far as Laravel has failed too.
+- **Nothing else about the app changes.** The command runs exactly as it did, and Laravel still sees what it saw: `onFailure()`, `emailOutputOnFailure()` and your error monitor don't hear of these failures on Laravel Cloud. SkyLock does.
+- **What still can't be seen there:** a command that ends itself with `exit()`, a task run with `exec()` or as another user (`user()`), and a command line that joins several commands. Those are reported as the scheduler has them, as before.
+- **Expect to hear of tasks that were already failing.** The first run after updating is the first that can say so.
+- Anywhere but Laravel Cloud nothing changes: the scheduler sees the exit code itself.
+- Tested with Laravel's own scheduler running real processes, on each version of Laravel and PHP the reporter supports.
+
 ## 0.7.0
 
 The reporter says what the server itself is doing, not only what the app uses, and what a deploy left in the app that production doesn't need. SkyLock shows all of it and judges none of it yet.

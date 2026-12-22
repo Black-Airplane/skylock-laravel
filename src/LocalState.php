@@ -7,8 +7,9 @@ use Throwable;
 
 /**
  * What the reporter remembers between minutes: the schedule's hash, what the
- * app runs on, the server's package list as it was last built, and the task
- * events the scheduler noted for the minute report.
+ * app runs on, the server's package list as it was last built, the task
+ * events the scheduler noted for the minute report, and for as long as a
+ * scheduled command runs on Laravel Cloud, how it ended (CommandEndings).
  * Small files under storage, not the app's cache, so remembering costs the
  * app nothing it would see: no cache calls, no queries when the cache is the
  * database, nothing in Nightwatch. They're per server, which suits what they
@@ -191,6 +192,56 @@ final class LocalState
         $json = @file_get_contents(self::listPath());
 
         return $json === false ? null : $json;
+    }
+
+    /**
+     * Opens an empty note for a scheduled command to say how it ended in.
+     *
+     * @return bool Whether it could be written, and so can be answered
+     */
+    public static function openRun(string $run): bool
+    {
+        try {
+            $path = self::runPath($run);
+            $directory = dirname($path);
+            if (! is_dir($directory)) {
+                @mkdir($directory, 0755, true);
+            }
+
+            return @touch($path) && @chmod($path, 0600);
+        } catch (Throwable) {
+            return false;
+        }
+    }
+
+    /** Only into a note that's open: once the scheduler has read it, nobody is waiting. */
+    public static function noteRun(string $run, string $said): void
+    {
+        if (is_file(self::runPath($run))) {
+            @file_put_contents(self::runPath($run), $said);
+        }
+    }
+
+    /** Null when there's no such note, or it can't be read. */
+    public static function readRun(string $run): ?string
+    {
+        $said = is_file(self::runPath($run)) ? @file_get_contents(self::runPath($run)) : false;
+
+        return $said === false ? null : $said;
+    }
+
+    /** What was said, and the note is gone. */
+    public static function closeRun(string $run): ?string
+    {
+        $said = self::readRun($run);
+        @unlink(self::runPath($run));
+
+        return $said;
+    }
+
+    public static function runPath(string $run): string
+    {
+        return self::path().'.run-'.$run;
     }
 
     public static function listPath(): string
