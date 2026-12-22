@@ -79,8 +79,8 @@ it('changes nothing the app sees: its own callbacks and the scheduler’s answer
 it('stays out of the way where the scheduler sees the exit code itself', function () {
     $failed = ranOnLaravelCloud(['TASK' => 'fails'], cloud: false);
 
-    // Laravel says it twice there: the task finished, badly, and then that it failed.
-    expect($failed['events'])->toBe(['starting', 'failed', 'failed'])
+    // From Laravel 12 it's said twice there: that the task finished, badly, and then that it failed.
+    expect(array_values(array_unique($failed['events'])))->toBe(['starting', 'failed'])
         ->and($failed['output'])->toContain('app: failure')
         ->and(ranOnLaravelCloud(['TASK' => 'works'], cloud: false)['events'])->toBe(['starting', 'finished']);
 });
