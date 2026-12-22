@@ -153,9 +153,10 @@ final class Packages
         }
 
         $lists = [];
-        foreach (ServerFiles::matching(AptSources::LISTS.'/*_Packages*') ?? [] as $path) {
+        foreach ([...(ServerFiles::matching(AptSources::LISTS.'/*_Packages*') ?? []), ...(ServerFiles::matching(AptSources::PRO_LISTS.'/*_Packages*') ?? [])] as $path) {
             $file = substr($path, strlen(ServerFiles::$root));
-            $lists[basename($file)] = ServerFiles::changedAt($file);
+            // By its whole path: Ubuntu Pro's lists have the names apt's own would.
+            $lists[$file] = ServerFiles::changedAt($file);
         }
 
         return sha1((string) json_encode([self::release(), $installed, $lists]));
@@ -187,7 +188,12 @@ final class Packages
      * Ubuntu images do), there are none, or a list couldn't be read whole
      * or changed while it was read. Never part of a list.
      *
-     * @return array{schema: int, sources: list<array{id: string, suite: string, component: string}>, packages: list<array<string, mixed>>, unlisted: int, unknownSources: int}|null
+     * A source the server knows of and can't install from is marked
+     * `unattached`: Ubuntu Pro's, on a server that doesn't have it
+     * (AptSources::PRO_LISTS). What's newer there is a fix the server is
+     * missing and can't get.
+     *
+     * @return array{schema: int, sources: list<array{id: string, suite: string, component: string, unattached?: true}>, packages: list<array<string, mixed>>, unlisted: int, unknownSources: int}|null
      */
     public static function list(): ?array
     {
@@ -207,7 +213,7 @@ final class Packages
             return null;
         }
 
-        /** @var array<string, array{id: string, suite: string, component: string}> $sources by "id|suite|component" */
+        /** @var array<string, array{id: string, suite: string, component: string, unattached?: true}> $sources by "id|suite|component" */
         $sources = [];
         /** @var array<string, true> $unknown the sources that aren't public ones, by where they are */
         $unknown = [];
@@ -220,11 +226,22 @@ final class Packages
         /** @var array<string, string|null> $ids */
         $ids = [];
 
-        foreach ($files as $path) {
+        $offered = self::proLists();
+
+        foreach ([...$files, ...$offered] as $path) {
+            $unattached = in_array($path, $offered, true);
             $named = AptSources::named(basename($path));
             // A list with no suite in its name is a private repository's flat one: counted by where it is.
             $at = $named['at'] ?? (string) preg_replace('/_Packages$/', '', basename($path));
-            $id = $named === null ? null : ($ids[$at.'|'.$named['suite']] ??= AptSources::id($at, $named['suite']));
+            $id = match (true) {
+                $named === null => null,
+                $unattached => AptSources::id($at, $named['suite'], AptSources::PRO_LISTS),
+                default => $ids[$at.'|'.$named['suite']] ??= AptSources::id($at, $named['suite']),
+            };
+            if ($unattached && ($named === null || ! in_array($id, AptSources::PRO, true) || isset($sources[$id.'|'.$named['suite'].'|'.$named['component']]))) {
+                // Not Ubuntu Pro's after all, or the server has Pro and apt's own lists have said so already.
+                continue;
+            }
             if ($named === null || $id === null) {
                 $unknown[$at] = true;
 
@@ -232,7 +249,7 @@ final class Packages
             }
 
             $source = $id.'|'.$named['suite'].'|'.$named['component'];
-            $sources[$source] = ['id' => $id, 'suite' => $named['suite'], 'component' => $named['component']];
+            $sources[$source] = ['id' => $id, 'suite' => $named['suite'], 'component' => $named['component'], ...($unattached ? ['unattached' => true] : [])];
 
             $whole = ServerFiles::eachEntry($path, function (array $entry) use ($installed, $source, &$carried, &$words, &$builtFrom): void {
                 $name = $entry['Package'];
@@ -319,6 +336,30 @@ final class Packages
             'unlisted' => $unlisted,
             'unknownSources' => count($unknown),
         ];
+    }
+
+    /**
+     * The lists Ubuntu's Pro client keeps of what Ubuntu Pro offers a
+     * server that isn't attached to it, as paths on disk. None when there's
+     * no such client, the server has Pro, or any of them can't be read as
+     * the others are: what Pro offers is then left out whole, and the rest
+     * of the list is sent as before.
+     *
+     * @return list<string>
+     */
+    private static function proLists(): array
+    {
+        $lists = ServerFiles::matching(AptSources::PRO_LISTS.'/*_Packages') ?? [];
+        if ((ServerFiles::matching(AptSources::PRO_LISTS.'/*_Packages.*') ?? []) !== []) {
+            return [];
+        }
+        foreach ($lists as $path) {
+            if (! @is_readable($path)) {
+                return [];
+            }
+        }
+
+        return $lists;
     }
 
     /**

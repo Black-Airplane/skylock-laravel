@@ -108,6 +108,14 @@ jobs:
           systemctl is-active nginx mysql postgresql redis-server memcached ssh "$fpm"
           ls -l /var/lib/apt/periodic /run/*.pid /run/*/*.pid
 
+      - name: What Ubuntu Pro offers a server that doesn't have it, as its own client keeps it
+        run: |
+          # ImageMagick is outside Ubuntu's main archive, so its later fixes are Pro's alone.
+          sudo apt-get install -y -qq ubuntu-pro-client imagemagick
+          sudo python3 /usr/lib/ubuntu-advantage/esm_cache.py
+          ls -l /var/lib/ubuntu-advantage/apt-esm/var/lib/apt/lists
+          pro security-status | tail -12
+
       - name: PHP-FPM as a Forge server has it, from Ondřej Surý's own source
         run: |
           # Where his PHP packages are now: his PPA says it's frozen and that they moved here.
